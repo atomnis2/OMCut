@@ -1,0 +1,61 @@
+name: Bug report
+description: Report a reproducible problem in OMCut
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. OMCut is a macOS Apple Silicon alpha for DaVinci Resolve Studio.
+  - type: input
+    id: version
+    attributes:
+      label: OMCut version
+      placeholder: "0.1.0"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: macOS / hardware
+      placeholder: "macOS 15.x, Apple M2"
+    validations:
+      required: true
+  - type: input
+    id: resolve
+    attributes:
+      label: DaVinci Resolve version
+      placeholder: "Resolve Studio 19.x"
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: Include what you expected vs what actually happened.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open timeline...
+        2. Run omcut ...
+        3. See error...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / output
+      description: Paste relevant output (run with `--json` or include `omcut doctor` output). Remove secrets.
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I can reproduce this on the latest release/main.
+          required: false
+        - label: I did not include secrets, private footage, or personal project files.
+          required: true

@@ -1,0 +1,32 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install dev tools
+        run: python -m pip install --upgrade pip ruff
+      - name: Lint
+        run: ruff check omcut_resolve.py tests
+      - name: Check formatting
+        run: ruff format --check omcut_resolve.py tests
+      - name: Compile
+        run: python -m py_compile omcut_resolve.py
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -t . -v

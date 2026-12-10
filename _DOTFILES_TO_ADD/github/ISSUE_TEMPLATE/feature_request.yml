@@ -1,0 +1,29 @@
+name: Feature request
+description: Suggest an improvement for OMCut
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / use case
+      description: What workflow are you trying to improve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope / constraints
+      description: Platform (macOS/Resolve), safety expectations, or alternatives considered.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: This keeps the local-first / safe-by-default workflow.
+          required: false

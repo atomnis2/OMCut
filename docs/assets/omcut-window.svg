@@ -1,0 +1,103 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="1380" viewBox="0 0 470 690" role="img" aria-labelledby="title desc">
+  <title id="title">OMCut desktop window</title>
+  <desc id="desc">A preview of the OMCut v0.1 window: a dark chat interface with preset buttons, a Smart Reframe checkbox, a conversation log showing three vertical shorts and marker counts, and an edit prompt.</desc>
+  <defs>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="12" stdDeviation="14" flood-color="#000000" flood-opacity="0.45"/>
+    </filter>
+    <linearGradient id="page" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#141416"/>
+      <stop offset="1" stop-color="#0a0a0b"/>
+    </linearGradient>
+    <linearGradient id="titlebar" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#333336"/>
+      <stop offset="1" stop-color="#2a2a2d"/>
+    </linearGradient>
+    <linearGradient id="run" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1177b8"/>
+      <stop offset="1" stop-color="#0e639c"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="470" height="690" fill="url(#page)"/>
+
+  <g filter="url(#shadow)">
+    <rect x="10" y="10" width="450" height="670" rx="12" fill="#1e1e1e"/>
+    <rect x="10" y="10" width="450" height="30" rx="12" fill="url(#titlebar)"/>
+    <rect x="10" y="28" width="450" height="12" fill="#2a2a2d"/>
+
+    <!-- macOS traffic lights -->
+    <circle cx="28" cy="25" r="5" fill="#ff5f57"/>
+    <circle cx="45" cy="25" r="5" fill="#febc2e"/>
+    <circle cx="62" cy="25" r="5" fill="#28c840"/>
+    <text x="235" y="29" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="9" fill="#b8b8b8">OMCut</text>
+
+    <!-- header -->
+    <text x="235" y="62" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#ffffff">OMCut - Apple Silicon Studio Edition</text>
+    <text x="235" y="80" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="9" fill="#4ec9b0">Ready - running 100% locally on the Apple GPU</text>
+
+    <!-- preset buttons -->
+    <rect x="22" y="94" width="208" height="28" rx="3" fill="#2d2d30"/>
+    <text x="126" y="112" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="8.5" fill="#ffffff">Find 3 Viral Hooks (9:16)</text>
+    <rect x="238" y="94" width="210" height="28" rx="3" fill="#2d2d30"/>
+    <text x="343" y="112" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="8.5" fill="#ffffff">Cut Mistakes &amp; Add B-Roll</text>
+
+    <!-- smart reframe -->
+    <rect x="23" y="132" width="10" height="10" rx="2" fill="#2d2d30" stroke="#6b6b6b" stroke-width="1"/>
+    <text x="40" y="141" font-family="-apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="8.5" fill="#c8c8c8">Smart Reframe shorts (slower; Resolve 21+)</text>
+
+    <!-- chat log -->
+    <rect x="20" y="154" width="430" height="416" rx="4" fill="#252526"/>
+
+    <!-- log: system -->
+    <text x="32" y="174" font-family="Menlo, Monaco, Courier New, monospace" font-size="8" font-weight="700" fill="#4ec9b0">System:</text>
+    <text x="32" y="188" font-family="Menlo, Monaco, Courier New, monospace" font-size="8" fill="#d4d4d4">Read 42 transcript cue(s) from 'Interview_v3'.</text>
+
+    <!-- log: user -->
+    <text x="32" y="210" font-family="Menlo, Monaco, Courier New, monospace" font-size="8" font-weight="700" fill="#dcdcaa">You:</text>
+    <text x="32" y="224" font-family="Menlo, Monaco, Courier New, monospace" font-size="8" fill="#d4d4d4">Find the 3 strongest viral hooks (20-45s each) and build</text>
+    <text x="32" y="236" font-family="Menlo, Monaco, Courier New, monospace" font-size="8" fill="#d4d4d4">9:16 vertical sub-timelines.</text>
+
+    <!-- log: AI -->
+    <text x="32" y="258" font-family="Menlo, Monaco, Courier New, monospace" font-size="8" font-weight="700" fill="#4ec9b0">OMCut AI:</text>
+    <text x="32" y="272" font-family="Menlo, Monaco, Courier New, monospace" font-size="8" fill="#d4d4d4">Safe copy created: 'Interview_v3_AI_Edit_20261209_1812'</text>
+    <text x="32" y="284" font-family="Menlo, Monaco, Courier New, monospace" font-size="8" fill="#d4d4d4">(original untouched).</text>
+    <text x="32" y="300" font-family="Menlo, Monaco, Courier New, monospace" font-size="8" fill="#d4d4d4">Created 3 short timelines in 'OMCut Shorts'.</text>
+    <text x="32" y="316" font-family="Menlo, Monaco, Courier New, monospace" font-size="8" fill="#d4d4d4">Added 7 red cut marker(s) and 4 blue B-roll marker(s).</text>
+
+    <!-- shorts list -->
+    <rect x="32" y="332" width="406" height="1" fill="#3a3a3c"/>
+    <circle cx="40" cy="352" r="3" fill="#e05252"/>
+    <text x="50" y="355" font-family="Menlo, Monaco, Courier New, monospace" font-size="8" fill="#d4d4d4">Hook 1</text>
+    <text x="112" y="355" font-family="Menlo, Monaco, Courier New, monospace" font-size="8" fill="#a0a0a0">00:12 - 00:48</text>
+    <text x="210" y="355" font-family="Menlo, Monaco, Courier New, monospace" font-size="8" fill="#4ec9b0">0:36</text>
+
+    <circle cx="40" cy="372" r="3" fill="#e05252"/>
+    <text x="50" y="375" font-family="Menlo, Monaco, Courier New, monospace" font-size="8" fill="#d4d4d4">Hook 2</text>
+    <text x="112" y="375" font-family="Menlo, Monaco, Courier New, monospace" font-size="8" fill="#a0a0a0">02:14 - 02:51</text>
+    <text x="210" y="375" font-family="Menlo, Monaco, Courier New, monospace" font-size="8" fill="#4ec9b0">0:37</text>
+
+    <circle cx="40" cy="392" r="3" fill="#e05252"/>
+    <text x="50" y="395" font-family="Menlo, Monaco, Courier New, monospace" font-size="8" fill="#d4d4d4">Hook 3</text>
+    <text x="112" y="395" font-family="Menlo, Monaco, Courier New, monospace" font-size="8" fill="#a0a0a0">05:03 - 05:39</text>
+    <text x="210" y="395" font-family="Menlo, Monaco, Courier New, monospace" font-size="8" fill="#4ec9b0">0:36</text>
+
+    <!-- legend -->
+    <rect x="32" y="418" width="8" height="8" rx="1" fill="#e05252"/>
+    <text x="45" y="426" font-family="-apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="7.5" fill="#a0a0a0">cut / mistake marker</text>
+    <rect x="150" y="418" width="8" height="8" rx="1" fill="#4a9eff"/>
+    <text x="163" y="426" font-family="-apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="7.5" fill="#a0a0a0">B-roll marker</text>
+
+    <!-- footer hint -->
+    <text x="32" y="452" font-family="-apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="7.5" fill="#7a7a7a">The original timeline is never edited directly. OMCut duplicates it first.</text>
+
+    <!-- input -->
+    <rect x="20" y="586" width="356" height="34" rx="3" fill="#3c3c3c"/>
+    <text x="32" y="607" font-family="-apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="9" fill="#e8e8e8">Remove filler words and tighten pauses</text>
+    <rect x="384" y="586" width="66" height="34" rx="3" fill="url(#run)"/>
+    <text x="417" y="607" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#ffffff">Run Edit</text>
+
+    <!-- bottom note -->
+    <text x="235" y="655" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="7" fill="#666666">Local inference · MLX · Qwen2.5-Coder · no cloud keys</text>
+  </g>
+</svg>

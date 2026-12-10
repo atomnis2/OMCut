@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="512" viewBox="0 0 1600 512" role="img" aria-label="OMCut logo">
+  <defs>
+    <style>
+      .word { font: 700 190px 'Helvetica Neue', Helvetica, Arial, sans-serif; letter-spacing: -2px; }
+    </style>
+  </defs>
+  <!-- mark -->
+  <g transform="translate(32,32)">
+    <rect x="24" y="24" width="400" height="400" rx="96" fill="#0F172A"/>
+    <rect x="112" y="112" width="224" height="224" rx="32" fill="none" stroke="#38BDF8" stroke-width="24"/>
+    <polygon points="190,178 190,270 264,224" fill="#F8FAFC"/>
+    <line x1="304" y1="100" x2="304" y2="178" stroke="#38BDF8" stroke-width="24" stroke-linecap="round"/>
+    <line x1="304" y1="270" x2="304" y2="348" stroke="#38BDF8" stroke-width="24" stroke-linecap="round"/>
+    <line x1="290" y1="178" x2="318" y2="178" stroke="#F8FAFC" stroke-width="8" stroke-linecap="round"/>
+    <line x1="290" y1="270" x2="318" y2="270" stroke="#F8FAFC" stroke-width="8" stroke-linecap="round"/>
+    <circle cx="330" cy="138" r="16" fill="#38BDF8"/>
+  </g>
+  <!-- wordmark -->
+  <text x="520" y="305" class="word" fill="#F8FAFC">OM</text>
+  <text x="860" y="305" class="word" fill="#38BDF8">Cut</text>
+  <text x="526" y="380" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="44" font-weight="500" letter-spacing="10" fill="#F8FAFC">ORIGINAL MOTION</text>
+</svg>

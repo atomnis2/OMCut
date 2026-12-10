@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "omcut"
+version = "0.1.0"
+description = "OMCut — local AI edit assistant for DaVinci Resolve Studio"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "OriginalMotion" }]
+keywords = ["omcut", "originalmotion", "davinci-resolve", "video-editing", "mlx", "local-ai", "cli"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: MacOS X",
+  "Intended Audience :: End Users/Desktop",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: MacOS",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Multimedia :: Video",
+]
+dependencies = [
+  "mlx-lm>=0.20.0; sys_platform == 'darwin' and platform_machine == 'arm64'",
+]
+
+[project.optional-dependencies]
+dev = ["ruff>=0.6", "pytest>=8"]
+
+[project.scripts]
+omcut = "omcut_resolve:main"
+
+[project.urls]
+Homepage = "https://github.com/atomnis2/OriginalMotion"
+Repository = "https://github.com/atomnis2/OriginalMotion"
+Issues = "https://github.com/atomnis2/OriginalMotion/issues"
+
+[tool.setuptools]
+py-modules = ["omcut_resolve"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B"]
