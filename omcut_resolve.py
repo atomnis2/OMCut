@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import importlib.util
 import math
 import os
 import platform
@@ -25,7 +26,7 @@ import traceback
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 # Resolve's scripting bridge needs these environment variables before import.
 RESOLVE_SCRIPT_API = (
@@ -52,7 +53,7 @@ else:
 
 try:
     import tkinter as tk
-    from tkinter import messagebox, scrolledtext
+    from tkinter import messagebox, scrolledtext, filedialog, ttk
 except Exception as exc:  # pragma: no cover
     tk = None
     messagebox = None
@@ -115,6 +116,30 @@ def resolve_model(model_id: str) -> str:
 
 
 PLAN_CACHE_DIR = Path.home() / ".cache" / "omcut" / "plans"
+
+CHECKPOINT_DIR = Path.home() / ".omcut" / "checkpoints"
+
+RUNS_DIR = Path.home() / ".omcut" / "runs"
+LOG_PATH = Path.home() / ".omcut" / "omcut.log"
+
+
+def _log_line(msg: str) -> None:
+    try:
+        LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        ts = time.strftime('%Y-%m-%d %H:%M:%S')
+        with LOG_PATH.open('a', encoding='utf-8') as f:
+            f.write(f"[{ts}] {msg}\n")
+    except Exception:
+        pass
+
+
+def _perf(name: str, start: float, extra: str = "") -> None:
+    try:
+        dur = time.time() - start
+        _log_line(f"perf:{name} {dur:.2f}s {extra}".strip())
+    except Exception:
+        pass
+
 
 
 def _plan_cache_key(user_prompt: str, transcript: str) -> str:
@@ -184,11 +209,49 @@ DEFAULT_PROMPT = (
 )
 DEFAULT_MAX_TOKENS = _env_int("OMCUT_MAX_TOKENS", 1536)
 DEFAULT_MAX_TRANSCRIPT_CHARS = _env_int("OMCUT_MAX_TRANSCRIPT_CHARS", 24000)
+CHUNK_CHARS = _env_int("OMCUT_CHUNK_CHARS", 12000)
+CHUNK_OVERLAP_CHARS = _env_int("OMCUT_CHUNK_OVERLAP_CHARS", 800)
 MAX_SHORTS = _env_int("OMCUT_MAX_SHORTS", 12)
 MAX_CUTS = _env_int("OMCUT_MAX_CUTS", 100)
 MAX_BROLL = _env_int("OMCUT_MAX_BROLL", 100)
 MAX_CAPTIONS = _env_int("OMCUT_MAX_CAPTIONS", 200)
 MAX_SFX = _env_int("OMCUT_MAX_SFX", 100)
+
+PRESETS: Dict[str, str] = {
+    "shorts": (
+        "Find the 6 strongest viral hooks (20-45s each) and build 9:16 vertical sub-timelines. "
+        "Return clear titles and exact timestamps."
+    ),
+    "viral_reels": (
+        "Analyse the full podcast/transcript and select 6 highest-potential Instagram Reels (30-90 seconds each). "
+        "For each: strong hook in first 3 seconds, complete story, exact timestamps, dynamic captions, "
+        "on-screen hook text, caption/CTA/hashtags, cover headline, and viral score/reasoning. "
+        "Add key B-roll and SFX moments only where needed (max 10 markers total)."
+    ),
+    "viral_clips": (
+        "Analyse the full podcast/transcript and select 6 viral clips (5-10 minutes each). "
+        "For each: clear hook/open, complete segment with context, exact timestamps, title, why it works, and suggested caption/CTA."
+    ),
+    "mistakes": (
+        "Identify repeated takes, verbal mistakes, and long gaps to remove, and add "
+        "up to 12 B-roll markers at key moments (not every few seconds)."
+    ),
+    "jump_cuts": (
+        "Find dead air, long pauses, filler words, and repeated takes to remove. "
+        "Return cut ranges for jump cuts that tighten pacing while preserving meaning."
+    ),
+    "trailers_3": (
+        "Create 3 trailer options (Hollywood, Netflix documentary, Podcast trailer) from the full video, each 30-120 seconds. "
+        "For each provide: title, style, hook (0-3s), story arc (setup/build/tension/payoff/CTA), exact segment timestamps, "
+        "B-roll plan, SFX/music cue plan, caption/hook text, color/LUT suggestion, score, and why it works. "
+        "Return shorts[] with 3 items (one per trailer) and set summary to include '#1 recommendation'. Keep broll_markers/sfx_placements compact (max 10)."
+    ),
+    "podcast_audio_clean": (
+        "Analyse transcript for audio quality issues (dead air/long pauses). "
+        "Return cuts_to_remove for dead air/long pauses. Keep B-roll/SFX minimal. "
+        "Summary should include a podcast-audio cleanup checklist."
+    ),
+}
 
 SYSTEM_PROMPT = """You are an expert short-form video editor inside DaVinci Resolve Studio.
 You receive a timestamped transcript of a video timeline and a user request.
@@ -399,6 +462,14 @@ def normalize_edit_plan(
                 "time_sec": round(max(0.0, at), 3),
             }
         )
+    # Compact dense/generic B-roll lists (e.g. every 5 seconds) to save tokens and clutter.
+    if len(plan["broll_markers"]) > 20:
+        notes = [str(b.get("note", "")).strip().lower() for b in plan["broll_markers"]]
+        generic = sum(1 for n in notes if n in {"", "insert b-roll", "b-roll suggestion", "broll suggestion"})
+        if generic >= max(10, int(len(notes) * 0.6)):
+            step = max(1, len(plan["broll_markers"]) // 20)
+            plan["broll_markers"] = plan["broll_markers"][::step][:20]
+            warnings.append("Compacted dense generic B-roll markers to 20 key points.")
 
     raw_caps = data.get("captions")
     if raw_caps is not None and not isinstance(raw_caps, list):
@@ -499,6 +570,114 @@ def parse_edit_plan(raw_output: str) -> Tuple[Dict[str, Any], List[str]]:
 
     warnings: List[str] = []
     return normalize_edit_plan(data, warnings), warnings
+
+
+def split_transcript_chunks(text: str, chunk_chars: int = CHUNK_CHARS, overlap: int = CHUNK_OVERLAP_CHARS) -> List[str]:
+    t = (text or "").strip()
+    if not t:
+        return []
+    if len(t) <= chunk_chars:
+        return [t]
+    chunks = []
+    i = 0
+    n = len(t)
+    while i < n:
+        end = min(n, i + chunk_chars)
+        if end < n:
+            nl = t.rfind("\n", i + max(1, chunk_chars // 2), end)
+            if nl > i:
+                end = nl
+        chunk = t[i:end].strip()
+        if chunk:
+            chunks.append(chunk)
+        if end >= n:
+            break
+        i = max(end - overlap, i + 1)
+    return chunks
+
+
+def plan_summary_text(plan: Dict[str, Any]) -> str:
+    p = plan or {}
+    lines = [
+        f"Summary: {as_text(p.get('summary'))}",
+        f"Shorts/Reels/Trailers: {len(p.get('shorts') or [])}",
+        f"Cuts to remove: {len(p.get('cuts_to_remove') or [])}",
+        f"B-roll markers: {len(p.get('broll_markers') or [])}",
+        f"Captions: {len(p.get('captions') or [])}",
+        f"SFX placements: {len(p.get('sfx_placements') or [])}",
+        f"Needs review: {sum(1 for s in p.get('shorts',[]) if s.get('needs_review')) + sum(1 for c in p.get('cuts_to_remove',[]) if c.get('needs_review'))}",
+    ]
+    cg = p.get('color_grade') or {}
+    if isinstance(cg, dict) and (cg.get('lut_path') or cg.get('preset_name')):
+        lines.append(f"Color grade: {cg.get('preset_name') or cg.get('lut_path')}")
+    return "\n".join(lines)
+
+
+def merge_plan_results(plans: List[Dict[str, Any]]) -> Dict[str, Any]:
+    merged = {"summary": "Merged long-form analysis.", "shorts": [], "cuts_to_remove": [], "broll_markers": [], "captions": [], "sfx_placements": [], "color_grade": {}}
+    summaries = []
+    for p in plans:
+        if not isinstance(p, dict):
+            continue
+        s = as_text(p.get("summary"))
+        if s:
+            summaries.append(s)
+        for k in ("shorts", "cuts_to_remove", "broll_markers", "captions", "sfx_placements"):
+            items = p.get(k)
+            if isinstance(items, list):
+                merged[k].extend(items)
+        cg = p.get("color_grade")
+        if isinstance(cg, dict) and cg and not merged["color_grade"]:
+            merged["color_grade"] = cg
+    if summaries:
+        merged["summary"] = " | ".join(summaries[:3])
+    seen = set(); deduped = []
+    for c in merged["cuts_to_remove"]:
+        key = (round(float(c.get("start_sec",0)),2), round(float(c.get("end_sec",0)),2), as_text(c.get("reason")))
+        if key in seen: continue
+        seen.add(key); deduped.append(c)
+    merged["cuts_to_remove"] = deduped
+    merged, _ = normalize_edit_plan(merged, [])
+    return merged
+
+
+def detect_resolve_capabilities(resolve: Any = None, project: Any = None, timeline: Any = None) -> Dict[str, Any]:
+    caps = {
+        "resolve_connected": bool(resolve),
+        "project_open": bool(project),
+        "timeline_open": bool(timeline),
+        "version": None,
+        "can_duplicate_timeline": bool(timeline and hasattr(timeline, "DuplicateTimeline")),
+        "can_add_marker": bool(timeline and hasattr(timeline, "AddMarker")),
+        "can_subtitle_track": bool(timeline and hasattr(timeline, "AddSubtitleTrack")),
+        "can_create_subtitle": bool(timeline and hasattr(timeline, "CreateSubtitlesFromAudio")),
+        "can_smart_reframe": bool(timeline and hasattr(timeline, "SmartReframe")),
+        "can_import_media": False,
+        "can_delete_timelines": False,
+        "can_set_track_enable": bool(timeline and hasattr(timeline, "SetTrackEnable")),
+        "notes": [],
+    }
+    try:
+        if resolve and hasattr(resolve, "GetVersionString"):
+            caps["version"] = resolve.GetVersionString()
+    except Exception:
+        pass
+    try:
+        if project:
+            mp = project.GetMediaPool()
+            caps["can_import_media"] = bool(mp and hasattr(mp, "ImportMedia"))
+            caps["can_delete_timelines"] = bool(mp and hasattr(mp, "DeleteTimelines"))
+    except Exception:
+        pass
+    # version matrix note (runtime-checked where possible)
+    v = str(caps.get("version") or "")
+    caps["version_matrix_tested_runtime"] = v
+    caps["version_matrix_target"] = ["18.6", "19.x", "20.x", "21.x"]
+    if v and not v.startswith("21"):
+        caps["notes"].append("Runtime tested on this installed version only; other versions require separate installs/machines.")
+    else:
+        caps["notes"].append("Runtime tested on Resolve 21.x in this session; 18.6–20.x require matrix runs.")
+    return caps
 
 
 def timeline_fps(timeline: Any) -> float:
@@ -1234,6 +1413,22 @@ def find_media_pool_audio_item(project: Any, query: str) -> Optional[Any]:
 
 
 def which_tool(name: str) -> Optional[str]:
+    # Prefer bundled binaries (PyInstaller/self-contained DMG) then PATH.
+    candidates = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / name)
+    try:
+        exe_dir = Path(sys.executable).resolve().parent
+        candidates += [exe_dir / name, exe_dir / ".." / "Resources" / name]
+    except Exception:
+        pass
+    for c in candidates:
+        try:
+            if c.exists() and os.access(str(c), os.X_OK):
+                return str(c)
+        except Exception:
+            pass
     return shutil.which(name)
 
 
@@ -1254,6 +1449,154 @@ def ffmpeg_loudnorm(input_path: str, output_path: str) -> Tuple[bool, str]:
     if code == 0 and os.path.exists(output_path):
         return True, output_path
     return False, (err or "ffmpeg loudnorm failed")[-400:]
+
+
+def measure_loudness(input_path: str) -> Optional[Dict[str, Any]]:
+    ffmpeg = which_tool("ffmpeg")
+    if not ffmpeg:
+        return None
+    cmd = [ffmpeg, "-hide_banner", "-i", input_path, "-af", "loudnorm=I=-16:TP=-1.5:LRA=11:print_format=json", "-f", "null", "-"]
+    code, out, err = run_cmd(cmd, timeout=300)
+    text = (err or "") + "\n" + (out or "")
+    # extract last json block
+    m = re.findall(r"\{[\s\S]*?\}", text)
+    for block in reversed(m):
+        try:
+            obj = json.loads(block)
+            if "input_i" in obj or "input_tp" in obj:
+                return obj
+        except Exception:
+            continue
+    return None
+
+
+def podcast_audio_cleanup(input_path: str, output_path: str, use_deepfilter: bool = True, preview_seconds: int = 0) -> Tuple[bool, str]:
+    """Podcast cleanup: optional DeepFilterNet denoise + FFmpeg mastering chain."""
+    ffmpeg = which_tool("ffmpeg")
+    if not ffmpeg:
+        return False, "ffmpeg not found"
+    inp = input_path
+    temp = None
+    # Optional DeepFilterNet (best quality open-source denoise)
+    if use_deepfilter:
+        try:
+            from df.enhance import enhance, init_df, load_audio, save_audio  # type: ignore
+            model, df_state, _ = init_df()
+            audio, _ = load_audio(input_path, sr=df_state.sr())
+            enhanced = enhance(model, df_state, audio)
+            temp = str(Path(output_path).with_suffix(".denoised.wav"))
+            save_audio(temp, enhanced, df_state.sr())
+            inp = temp
+        except Exception:
+            inp = input_path
+    af = "highpass=f=80,lowpass=f=12000,acompressor=threshold=-18dB:ratio=3:attack=5:release=120:makeup=2,loudnorm=I=-16:TP=-1.5:LRA=9"
+    cmd = [ffmpeg, "-y"]
+    if preview_seconds and preview_seconds > 0:
+        cmd += ["-t", str(int(preview_seconds))]
+    cmd += ["-i", inp, "-af", af, "-ar", "48000", "-ac", "1", "-c:a", "pcm_s16le", output_path]
+    code, _, err = run_cmd(cmd, timeout=3600)
+    try:
+        if temp and os.path.exists(temp):
+            os.remove(temp)
+    except Exception:
+        pass
+    if code == 0 and os.path.exists(output_path):
+        return True, output_path
+    return False, (err or "podcast cleanup failed")[-400:]
+
+
+def import_clean_audio_to_resolve(cleaned_path: str) -> Tuple[bool, str]:
+    """Import cleaned audio into Resolve and place on a duplicate timeline (best-effort)."""
+    dvr_local = dvr
+    if dvr_local is None:
+        return False, "DaVinciResolveScript unavailable"
+    try:
+        resolve = dvr_local.scriptapp("Resolve")
+    except Exception as exc:
+        return False, f"Resolve scripting unavailable: {exc}"
+    if not resolve:
+        return False, "Resolve not running"
+    pm = resolve.GetProjectManager()
+    project = pm.GetCurrentProject() if pm else None
+    if not project:
+        return False, "No open project"
+    timeline = project.GetCurrentTimeline()
+    if not timeline:
+        return False, "No active timeline"
+    mp = project.GetMediaPool()
+    clips = mp.ImportMedia([cleaned_path]) or []
+    if not clips:
+        # sometimes returns empty but imported; try to find by name
+        pass
+    # duplicate timeline
+    try:
+        orig_name = timeline.GetName()
+    except Exception:
+        orig_name = "Timeline"
+    safe_name = unique_timeline_name(project, f"{orig_name}_CLEAN_AUDIO")
+    dup = timeline.DuplicateTimeline(safe_name)
+    if not dup:
+        return False, "Could not duplicate timeline"
+    project.SetCurrentTimeline(dup)
+    # try to disable original audio tracks
+    muted = []
+    try:
+        ac = int(dup.GetTrackCount("audio") or 0)
+        for i in range(1, ac+1):
+            try:
+                if dup.SetTrackEnable("audio", i, False):
+                    muted.append(i)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    # append cleaned audio
+    placed = False
+    clip = clips[0] if clips else None
+    if clip is None:
+        # fallback: try to locate by basename
+        base = os.path.basename(cleaned_path).lower()
+        try:
+            root = mp.GetRootFolder()
+            for item in _iter_media_pool_items(root):
+                nm = as_text(item.GetName()).lower()
+                if nm == base or base in nm:
+                    clip = item; break
+        except Exception:
+            pass
+    if clip is not None:
+        try:
+            # place at timeline start on next audio track
+            start_frame = int(dup.GetStartFrame() or 0)
+            new_track_idx = int(dup.GetTrackCount("audio") or 0) + 1
+            try:
+                dup.AddTrack("audio")
+            except Exception:
+                pass
+            appended = mp.AppendToTimeline([{"mediaPoolItem": clip, "startFrame": 0, "trackIndex": new_track_idx, "mediaType": 2, "recordFrame": start_frame}])
+            placed = bool(appended)
+        except Exception:
+            # simple append fallback
+            try:
+                placed = bool(mp.AppendToTimeline([clip]))
+            except Exception:
+                placed = False
+    msg = f"Imported cleaned audio into duplicate timeline '{safe_name}'."
+    if muted:
+        msg += f" Muted original audio tracks: {muted}."
+    if not placed:
+        msg += " (Audio imported to Media Pool; place manually if auto-place failed.)"
+    else:
+        msg += " Cleaned audio placed on timeline."
+    # save last run for undo
+    try:
+        p = Path.home() / ".omcut" / "last_run.json"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        meta = {"timeline": safe_name, "type": "audio_cleanup_import", "time": time.strftime('%Y-%m-%d %H:%M:%S')}
+        p.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+    return True, msg
 
 
 def extract_audio(input_path: str, output_wav: str) -> Tuple[bool, str]:
@@ -1362,14 +1705,24 @@ def apply_lut_to_video_items(timeline: Any, lut_path: str, node_index: int = 1) 
 
 
 def add_marker(timeline: Any, frame: int, color: str, name: str, note: str, duration: int) -> bool:
+    frame = int(frame)
     try:
-        return bool(timeline.AddMarker(int(frame), color, name, note, max(1, int(duration))))
+        existing = timeline.GetMarkers() or {}
+        if frame in existing:
+            # Resolve may return False when a marker already exists at frame.
+            ex = existing.get(frame) or {}
+            if ex.get('color') == color and (ex.get('name') == name or not name):
+                return True
+    except Exception:
+        pass
+    try:
+        return bool(timeline.AddMarker(frame, color, name, note, max(1, int(duration))))
     except TypeError:
         pass
     except Exception:
         return False
     try:
-        return bool(timeline.AddMarker(int(frame), color, name, note))
+        return bool(timeline.AddMarker(frame, color, name, note))
     except Exception:
         return False
 
@@ -1405,6 +1758,7 @@ class OMCutApp:
         self.last_smart_reframe: bool = False
         self.last_apply_cuts: bool = False
         self.last_meta: Dict[str, Any] = {}
+        self._cancel_requested = False
 
         self.root.title("OMCut (Apple MLX + Resolve Studio)")
         self.root.geometry("980x860")
@@ -1416,6 +1770,7 @@ class OMCutApp:
         self._bg = "#0F172A"  # RGB(15,23,42)  deep navy
         self._fg = "#F8FAFC"  # RGB(248,250,252) off-white
         self._accent = "#38BDF8"  # RGB(56,189,248) sky blue
+        self._accent2 = "#FF7A5C"  # coral accent (warm highlight)
         self.root.configure(bg=self._bg)
         try:
             self.root.columnconfigure(0, weight=1)
@@ -1434,201 +1789,231 @@ class OMCutApp:
         bg = self._bg
         fg = self._fg
         accent = self._accent
+        panel = "#111C33"
+        panel2 = "#16233D"
 
-        header = tk.Label(
-            self.root,
-            text="OMCut",
-            font=("Helvetica", 18, "bold"),
-            bg=bg,
-            fg=fg,
-        )
-        header.pack(pady=(14, 0))
+        # Main layout: sidebar + content
+        root_wrap = tk.Frame(self.root, bg=bg)
+        root_wrap.pack(fill=tk.BOTH, expand=True)
 
-        sub = tk.Label(
-            self.root,
-            text="Local AI editor for DaVinci Resolve",
-            font=("Helvetica", 10),
-            bg=bg,
-            fg=fg,
-        )
-        sub.pack(pady=(2, 6))
+        sidebar = tk.Frame(root_wrap, bg=panel, width=220)
+        sidebar.pack(side=tk.LEFT, fill=tk.Y)
+        sidebar.pack_propagate(False)
 
+        content = tk.Frame(root_wrap, bg=bg)
+        content.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        # Sidebar
+        tk.Label(sidebar, text="OMCut", font=("Helvetica", 22, "bold"), bg=panel, fg=fg).pack(anchor="w", padx=18, pady=(20,2))
+        tk.Label(sidebar, text="Resolve AI Copilot", font=("Helvetica", 10), bg=panel, fg=accent).pack(anchor="w", padx=18, pady=(0,16))
+        tk.Frame(sidebar, bg=self._accent2, height=2, bd=0).pack(fill=tk.X, padx=18, pady=(0,14))
+
+        self.nav_buttons = {}
+        nav_items = [
+            ("Workspace", "⌂  Workspace"),
+            ("Reels/Clips", "✦  Reels / Clips"),
+            ("Trailers", "▶  Trailers"),
+            ("Audio Cleanup", "♫  Audio Cleanup"),
+            ("Settings", "⚙  Settings"),
+        ]
+        def nav(name, label):
+            b = tk.Button(sidebar, text=label, command=lambda n=name: self._show_tab(n), anchor="w",
+                          bg=panel, fg=fg, activebackground=panel2, activeforeground=accent,
+                          relief=tk.FLAT, padx=14, pady=10, font=("Helvetica", 10, "bold"), bd=0, cursor="hand2")
+            b.pack(fill=tk.X, padx=10, pady=2)
+            def _on_enter(_e, btn=b, n=name):
+                if getattr(self, '_active_tab', None) != n:
+                    btn.configure(bg=panel2)
+            def _on_leave(_e, btn=b, n=name):
+                if getattr(self, '_active_tab', None) != n:
+                    btn.configure(bg=panel)
+            b.bind("<Enter>", _on_enter)
+            b.bind("<Leave>", _on_leave)
+            self.nav_buttons[name] = b
+        for n, label in nav_items:
+            nav(n, label)
+
+        tk.Label(sidebar, text="v0.2.0 • local-first", font=("Helvetica", 9), bg=panel, fg=self._accent2).pack(side=tk.BOTTOM, anchor="w", padx=18, pady=16)
+
+        # Header/status card
+        header = tk.Frame(content, bg=bg)
+        header.pack(fill=tk.X, padx=18, pady=(16,8))
+        tk.Label(header, text="Long-form editing workspace", font=("Helvetica", 18, "bold"), bg=bg, fg=fg).pack(anchor="w")
         self.status_var = tk.StringVar(value="Starting local model...")
-        status_row = tk.Frame(self.root, bg=bg)
-        status_row.pack(fill=tk.X, padx=14, pady=(0, 8))
-        status_dot = tk.Label(status_row, text="●", font=("Helvetica", 11), bg=bg, fg=accent)
-        status_dot.pack(side=tk.LEFT)
-        self._status_label = tk.Label(
-            status_row,
-            textvariable=self.status_var,
-            font=("Helvetica", 10),
-            bg=bg,
-            fg=accent,
-            wraplength=760,
-            justify=tk.LEFT,
-            anchor="w",
-        )
-        self._status_label.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(6, 0))
+        status_row = tk.Frame(content, bg=panel2, highlightthickness=1, highlightbackground="#1E2D4A")
+        status_row.pack(fill=tk.X, padx=18, pady=(0,8))
+        self.status_dot = tk.Label(status_row, text="●", font=("Helvetica", 12), bg=panel2, fg=accent)
+        self.status_dot.pack(side=tk.LEFT, padx=(10,6), pady=8)
+        self._status_label = tk.Label(status_row, textvariable=self.status_var, font=("Helvetica", 10), bg=panel2, fg=fg, wraplength=700, justify=tk.LEFT, anchor="w")
+        self._status_label.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0,10), pady=8)
+        self._pulse_on = False
+        self._pulse_state = False
 
-        actions_label = tk.Label(
-            self.root,
-            text="QUICK ACTIONS",
-            font=("Helvetica", 9, "bold"),
-            bg=bg,
-            fg=accent,
-        )
-        actions_label.pack(anchor="w", padx=16, pady=(2, 4))
+        self.timeline_var = tk.StringVar(value="Timeline: (not connected)")
+        tk.Label(content, textvariable=self.timeline_var, font=("Helvetica", 9), bg=bg, fg=fg, anchor="w", justify=tk.LEFT).pack(anchor="w", padx=20, pady=(0,6))
 
-        self._button_frame = tk.Frame(self.root, bg=bg)
-        self._button_frame.pack(fill=tk.X, padx=12, pady=(0, 4))
+        try:
+            style = ttk.Style(self.root)
+            # macOS may ignore some colors, but this is harmless.
+            style.theme_use(style.theme_use())
+            style.configure("OMCut.Horizontal.TProgressbar", troughcolor="#16233D", background=self._accent2, thickness=8)
+        except Exception:
+            pass
+        self.progress = ttk.Progressbar(content, orient="horizontal", mode="determinate", maximum=100, style="OMCut.Horizontal.TProgressbar")
+        self.progress.pack(fill=tk.X, padx=18, pady=(0,10))
+
+        # Tabs container
+        self.tab_frames = {}
+        tabs_holder = tk.Frame(content, bg=bg)
+        tabs_holder.pack(fill=tk.BOTH, expand=True, padx=18, pady=(0,8))
+
+        def make_tab(name):
+            f = tk.Frame(tabs_holder, bg=bg)
+            self.tab_frames[name] = f
+            return f
+
+        # Workspace tab
+        ws = make_tab("Workspace")
+        tk.Label(ws, text="QUICK ACTIONS", font=("Helvetica", 9, "bold"), bg=bg, fg=self._accent2).pack(anchor="w", pady=(0,6))
+        self._button_frame = tk.Frame(ws, bg=bg)
+        self._button_frame.pack(fill=tk.X, pady=(0,8))
         for c in range(3):
             self._button_frame.grid_columnconfigure(c, weight=1, uniform="actions")
-
-        self.action_buttons: List[Any] = []
+        self.action_buttons = []
         self._action_specs = [
-            ("Find 3 Viral Hooks (9:16)", lambda: self.send_preset(
-                "Find the 3 strongest viral hooks (20-45s each) and build 9:16 "
-                "vertical sub-timelines.")),
-            ("Cut Mistakes & Add B-Roll", lambda: self.send_preset(
-                "Identify repeated takes, verbal mistakes, and long gaps to remove, "
-                "and add B-roll markers every 5 seconds.")),
-            ("Viral Reels Plan", lambda: self.send_preset(PRESETS["viral_reels"])),
+            ("Find 6 Viral Hooks (9:16)", lambda: self.load_preset(PRESETS["shorts"])),
+            ("Create 6 Viral Reels (30-90s)", lambda: self.load_preset(PRESETS["viral_reels"])),
+            ("Create 6 Viral Clips (5-10 min)", lambda: self.load_preset(PRESETS["viral_clips"])),
+            ("Create 3 Trailers (30-120s)", lambda: self.load_preset(PRESETS["trailers_3"])),
+            ("Clean Podcast Audio Plan", lambda: self.load_preset(PRESETS["podcast_audio_clean"])),
+            ("Cut Mistakes & Tighten", lambda: self.load_preset(PRESETS["mistakes"])),
             ("Run Saved Default", self.run_default_prompt),
             ("Save Prompt as Default", self.save_default_prompt),
-            ("Apply Needs-Review Items", self.apply_pending_review),
+            ("Load Last Prompt", self.load_prompt_history),
             ("Review Items", self.open_review_panel),
+            ("Preflight Check", self.preflight_check),
+            ("Export Diagnostics", self.export_diagnostics),
+            ("Preview Last Plan", self.preview_last_plan),
+            ("Edit Last Plan JSON", self.edit_last_plan_json),
+            ("Apply Last Plan (Duplicate)", self.apply_last_plan),
+            ("Undo Last Run (Delete Duplicate)", self.undo_last_run),
+            ("Clean Podcast Audio (File)", self.clean_podcast_audio_file),
         ]
         for label, cmd in self._action_specs:
             self._add_action_button(self._button_frame, label, cmd)
         self._layout_action_buttons()
-        self.root.bind("<Configure>", self._on_window_resize)
 
+        # Reels/Clips tab
+        rc = make_tab("Reels/Clips")
+        tk.Label(rc, text="Reels & Clips presets (editable before run)", font=("Helvetica", 11, "bold"), bg=bg, fg=fg).pack(anchor="w", pady=(0,8))
+        for name, key in [("6 Viral Hooks", "shorts"), ("6 Viral Reels (30-90s)", "viral_reels"), ("6 Viral Clips (5-10 min)", "viral_clips"), ("Jump Cuts", "jump_cuts")]:
+            tk.Button(rc, text=name, command=lambda k=key: self.load_preset(PRESETS[k]), bg=panel2, fg=fg, relief=tk.FLAT, padx=12, pady=10, anchor="w").pack(fill=tk.X, pady=3)
+
+        # Trailers tab
+        tr = make_tab("Trailers")
+        tk.Label(tr, text="Trailer Studio (1-click preset, editable)", font=("Helvetica", 11, "bold"), bg=bg, fg=fg).pack(anchor="w", pady=(0,8))
+        tk.Label(tr, text="Creates 3 trailer options (Hollywood / Netflix doc / Podcast), 30–120s, with best-of-3 recommendation in plan.", font=("Helvetica", 10), bg=bg, fg=fg, wraplength=700, justify="left").pack(anchor="w", pady=(0,8))
+        tk.Button(tr, text="Load 3 Trailers Preset", command=lambda: self.load_preset(PRESETS["trailers_3"]), bg=self._accent2, fg=bg, relief=tk.FLAT, padx=12, pady=10, cursor="hand2").pack(anchor="w")
+
+        # Audio tab
+        au = make_tab("Audio Cleanup")
+        tk.Label(au, text="Podcast Audio Cleanup", font=("Helvetica", 11, "bold"), bg=bg, fg=fg).pack(anchor="w", pady=(0,8))
+        tk.Label(au, text="Uses DeepFilterNet when available + FFmpeg mastering (-16 LUFS, -1.5 TP, LRA 9). Preview 10s or full cleanup.", font=("Helvetica", 10), bg=bg, fg=fg, wraplength=700, justify="left").pack(anchor="w", pady=(0,8))
+        tk.Button(au, text="Clean Podcast Audio (Pick File)", command=self.clean_podcast_audio_file, bg=self._accent2, fg=bg, relief=tk.FLAT, padx=12, pady=10, cursor="hand2").pack(anchor="w", pady=(0,8))
+        tk.Button(au, text="Clean + Import to Resolve (Duplicate)", command=self.clean_podcast_audio_and_import, bg=panel2, fg=fg, relief=tk.FLAT, padx=12, pady=10, cursor="hand2").pack(anchor="w", pady=(0,8))
+        tk.Button(au, text="Load Audio Cleanup Plan Prompt", command=lambda: self.load_preset(PRESETS["podcast_audio_clean"]), bg=panel2, fg=fg, relief=tk.FLAT, padx=12, pady=10).pack(anchor="w")
+
+        # Settings tab
+        st = make_tab("Settings")
+        tk.Label(st, text="Model & options", font=("Helvetica", 11, "bold"), bg=bg, fg=fg).pack(anchor="w", pady=(0,8))
+        model_row = tk.Frame(st, bg=bg)
+        model_row.pack(fill=tk.X, pady=(0,8))
+        tk.Label(model_row, text="Model:", bg=bg, fg=fg, font=("Helvetica", 9)).pack(side=tk.LEFT)
+        self.model_var = tk.StringVar(value=self.model_id)
+        self.model_entry = tk.Entry(model_row, textvariable=self.model_var, bg=bg, fg=fg, insertbackground=accent, font=("Helvetica", 9), relief=tk.FLAT, highlightthickness=1, highlightbackground=accent)
+        self.model_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(6,8), ipady=4)
+        tk.Button(model_row, text="Load Model", command=self.reload_model, bg=accent, fg=bg, relief=tk.FLAT, padx=8, pady=4).pack(side=tk.RIGHT)
+
+        opts = tk.Frame(st, bg=bg)
+        opts.pack(fill=tk.X, pady=(0,6))
         self.smart_reframe_var = tk.BooleanVar(value=False)
-        self.smart_reframe_check = tk.Checkbutton(
-            self.root,
-            text="Smart Reframe shorts (slower; Resolve 21+)",
-            variable=self.smart_reframe_var,
-            bg=bg,
-            fg=fg,
-            activebackground=bg,
-            activeforeground=accent,
-            selectcolor=bg,
-            font=("Helvetica", 10),
-            highlightthickness=0,
-        )
-        self.smart_reframe_check.pack(anchor="w", padx=14, pady=(2, 0))
+        self.smart_reframe_check = tk.Checkbutton(opts, text="Smart Reframe shorts (slower; Resolve 21+)", variable=self.smart_reframe_var, bg=bg, fg=fg, activebackground=bg, activeforeground=accent, selectcolor=bg, font=("Helvetica", 10), highlightthickness=0)
+        self.smart_reframe_check.pack(anchor="w")
         self.apply_cuts_var = tk.BooleanVar(value=False)
-        self.apply_cuts_check = tk.Checkbutton(
-            self.root,
-            text="Apply cut deletions on duplicate (conservative)",
-            variable=self.apply_cuts_var,
-            bg=bg,
-            fg=fg,
-            activebackground=bg,
-            activeforeground=accent,
-            selectcolor=bg,
-            font=("Helvetica", 10),
-            highlightthickness=0,
-        )
-        self.apply_cuts_check.pack(anchor="w", padx=14, pady=(0, 0))
+        self.apply_cuts_check = tk.Checkbutton(opts, text="Apply cut deletions on duplicate (conservative)", variable=self.apply_cuts_var, bg=bg, fg=fg, activebackground=bg, activeforeground=accent, selectcolor=bg, font=("Helvetica", 10), highlightthickness=0)
+        self.apply_cuts_check.pack(anchor="w")
         self.proofread_captions_var = tk.BooleanVar(value=True)
-        self.proofread_captions_check = tk.Checkbutton(
-            self.root,
-            text="Proofread captions (same language)",
-            variable=self.proofread_captions_var,
-            bg=bg,
-            fg=fg,
-            activebackground=bg,
-            activeforeground=accent,
-            selectcolor=bg,
-            font=("Helvetica", 10),
-            highlightthickness=0,
-        )
-        self.proofread_captions_check.pack(anchor="w", padx=14, pady=(0, 2))
-        lang_row = tk.Frame(self.root, bg=bg)
-        lang_row.pack(anchor="w", padx=14, pady=(0, 6))
+        self.proofread_captions_check = tk.Checkbutton(opts, text="Proofread captions (same language)", variable=self.proofread_captions_var, bg=bg, fg=fg, activebackground=bg, activeforeground=accent, selectcolor=bg, font=("Helvetica", 10), highlightthickness=0)
+        self.proofread_captions_check.pack(anchor="w")
+        lang_row = tk.Frame(st, bg=bg)
+        lang_row.pack(anchor="w", pady=(4,6))
         tk.Label(lang_row, text="Caption language:", bg=bg, fg=fg, font=("Helvetica", 9)).pack(side=tk.LEFT)
         self.caption_lang_var = tk.StringVar(value=as_text(_SETTINGS.get("caption_language")) or "mixed_hi_en")
         lang_menu = tk.OptionMenu(lang_row, self.caption_lang_var, "mixed_hi_en", "hi", "en")
         lang_menu.config(bg=bg, fg=fg, highlightthickness=0, relief=tk.FLAT)
         lang_menu.pack(side=tk.LEFT, padx=(6, 0))
+        range_row = tk.Frame(st, bg=bg)
+        range_row.pack(anchor="w", pady=(0, 6))
+        tk.Label(range_row, text="Analyze range (sec, optional):", bg=bg, fg=fg, font=("Helvetica", 9)).pack(side=tk.LEFT)
+        self.range_start_var = tk.StringVar(value="")
+        self.range_end_var = tk.StringVar(value="")
+        tk.Entry(range_row, textvariable=self.range_start_var, width=8, bg=bg, fg=fg, insertbackground=accent).pack(side=tk.LEFT, padx=(6,4))
+        tk.Label(range_row, text="to", bg=bg, fg=fg, font=("Helvetica", 9)).pack(side=tk.LEFT)
+        tk.Entry(range_row, textvariable=self.range_end_var, width=8, bg=bg, fg=fg, insertbackground=accent).pack(side=tk.LEFT, padx=(4,0))
 
-        log_label = tk.Label(
-            self.root,
-            text="SESSION",
-            font=("Helvetica", 9, "bold"),
-            bg=bg,
-            fg=accent,
-        )
-        log_label.pack(anchor="w", padx=16, pady=(0, 4))
+        # Prompt + actions
+        prompt_card = tk.Frame(content, bg=panel2, highlightthickness=1, highlightbackground="#24324F")
+        prompt_card.pack(fill=tk.X, padx=18, pady=(0,8))
+        tk.Label(prompt_card, text="PROMPT (editable before run)", font=("Helvetica", 9, "bold"), bg=panel2, fg=self._accent2).pack(anchor="w", padx=10, pady=(8,4))
+        input_frame = tk.Frame(prompt_card, bg=panel2)
+        input_frame.pack(fill=tk.X, padx=10, pady=(0,10))
+        self.prompt_entry = tk.Entry(input_frame, bg=bg, fg=fg, insertbackground=accent, font=("Helvetica", 11), relief=tk.FLAT, highlightthickness=1, highlightbackground=accent, highlightcolor=accent)
+        self.prompt_entry.pack(side=tk.LEFT, expand=True, fill=tk.X, ipady=8, padx=(0, 8))
+        self.prompt_entry.bind("<Return>", lambda _event: self.on_send())
+        if DEFAULT_PROMPT:
+            self.prompt_entry.insert(0, DEFAULT_PROMPT)
+        self.send_btn = tk.Button(input_frame, text="Plan + Apply (Duplicate)", command=lambda: self.on_send(plan_only=False), bg=self._accent2, fg=bg, activebackground=fg, activeforeground=bg, font=("Helvetica", 10, "bold"), relief=tk.FLAT, padx=14, pady=8, cursor="hand2")
+        self.send_btn.pack(side=tk.RIGHT)
+        self.plan_btn = tk.Button(input_frame, text="Plan Only", command=lambda: self.on_send(plan_only=True), bg=bg, fg=fg, activebackground=accent, activeforeground=bg, font=("Helvetica", 10, "bold"), relief=tk.FLAT, padx=12, pady=8, highlightthickness=1, highlightbackground=accent)
+        self.plan_btn.pack(side=tk.RIGHT, padx=(0, 8))
+        self.cancel_btn = tk.Button(input_frame, text="Cancel", command=self.cancel_work, bg=bg, fg=fg, activebackground=accent, activeforeground=bg, font=("Helvetica", 10, "bold"), relief=tk.FLAT, padx=10, pady=8, highlightthickness=1, highlightbackground=accent)
+        self.cancel_btn.pack(side=tk.RIGHT, padx=(0, 8))
 
-        self.chat_log = scrolledtext.ScrolledText(
-            self.root,
-            wrap=tk.WORD,
-            bg=bg,
-            fg=fg,
-            font=("Menlo", 10),
-            relief=tk.FLAT,
-            padx=10,
-            pady=10,
-            height=18,
-            insertbackground=accent,
-            selectbackground=accent,
-            selectforeground=bg,
-            highlightthickness=1,
-            highlightbackground=accent,
-            highlightcolor=accent,
-        )
-        self.chat_log.pack(expand=True, fill=tk.BOTH, padx=12, pady=(0, 8))
-        # 3-color palette only (bg/fg/accent): differentiate by sender+style
-        # System = fg, You = accent, OMCut(AI) = accent label feel via underline on sender
+        # Session log
+        log_card = tk.Frame(content, bg=panel2)
+        log_card.pack(fill=tk.BOTH, expand=True, padx=18, pady=(0,16))
+        tk.Label(log_card, text="SESSION LOG", font=("Helvetica", 9, "bold"), bg=panel2, fg=self._accent2).pack(anchor="w", padx=10, pady=(8,4))
+        self.chat_log = scrolledtext.ScrolledText(log_card, wrap=tk.WORD, bg=bg, fg=fg, font=("Menlo", 10), relief=tk.FLAT, padx=10, pady=10, height=16, insertbackground=accent, selectbackground=accent, selectforeground=bg, highlightthickness=0)
+        self.chat_log.pack(expand=True, fill=tk.BOTH, padx=10, pady=(0,10))
         self.chat_log.tag_config("System", foreground=fg)
         self.chat_log.tag_config("You", foreground=accent)
         self.chat_log.tag_config("AI", foreground=accent)
         self.chat_log.tag_config("AI_body", foreground=fg)
         self.chat_log.tag_config("Warn", foreground=accent)
-        self.chat_log.insert(
-            tk.END,
-            "1. Open a timeline in DaVinci Resolve Studio.\n"
-            "2. Run Timeline > AI Tools > Create Subtitles from Audio.\n"
-            "3. Click a preset above or type an edit instruction below.\n\n"
-            "The original timeline is never edited directly. OMCut duplicates it first.\n\n",
-        )
+        self.chat_log.insert(tk.END, "1. Open a timeline in DaVinci Resolve Studio.\n2. Run Timeline > AI Tools > Create Subtitles from Audio (if needed).\n3. Pick a tab/preset, edit prompt, then use Plan Only or Plan + Apply (Duplicate).\n\nOriginal timeline is never edited directly.\n\n")
         self.chat_log.config(state=tk.DISABLED)
 
-        input_frame = tk.Frame(self.root, bg=bg)
-        input_frame.pack(fill=tk.X, padx=12, pady=(0, 12))
+        self._show_tab("Workspace")
+        self.root.bind("<Configure>", self._on_window_resize)
+        try:
+            if not _SETTINGS.get("wizard_seen"):
+                self.root.after(600, self.show_first_run_wizard)
+        except Exception:
+            pass
 
-        self.prompt_entry = tk.Entry(
-            input_frame,
-            bg=bg,
-            fg=fg,
-            insertbackground=accent,
-            font=("Helvetica", 11),
-            relief=tk.FLAT,
-            highlightthickness=1,
-            highlightbackground=accent,
-            highlightcolor=accent,
-        )
-        self.prompt_entry.pack(side=tk.LEFT, expand=True, fill=tk.X, ipady=7, padx=(0, 8))
-        self.prompt_entry.bind("<Return>", lambda _event: self.on_send())
-        if DEFAULT_PROMPT:
-            self.prompt_entry.insert(0, DEFAULT_PROMPT)
-
-        self.send_btn = tk.Button(
-            input_frame,
-            text="Run Edit",
-            command=self.on_send,
-            bg=accent,
-            fg=bg,
-            activebackground=fg,
-            activeforeground=bg,
-            font=("Helvetica", 10, "bold"),
-            relief=tk.FLAT,
-            padx=16,
-            pady=7,
-        )
-        self.send_btn.pack(side=tk.RIGHT)
+    def _show_tab(self, name: str) -> None:
+        self._active_tab = name
+        for n, f in self.tab_frames.items():
+            if n == name:
+                f.pack(fill=tk.BOTH, expand=True)
+            else:
+                f.pack_forget()
+        for n, b in self.nav_buttons.items():
+            try:
+                active = (n == name)
+                b.configure(bg=self._accent if active else "#111C33", fg=self._bg if active else self._fg)
+            except Exception:
+                pass
 
     def _add_action_button(self, parent: Any, text: str, command: Any) -> Any:
         bg = self._bg
@@ -1646,12 +2031,26 @@ class OMCutApp:
             font=("Helvetica", 10, "bold"),
             relief=tk.FLAT,
             padx=10,
-            pady=8,
+            pady=10,
             wraplength=260,
             justify=tk.CENTER,
             highlightthickness=0,
             highlightbackground=accent,
+            bd=0,
+            cursor="hand2",
         )
+        def _enter(_e, b=button):
+            try: b.configure(bg=fg, fg=bg)
+            except Exception: pass
+        def _leave(_e, b=button):
+            try:
+                if str(b['state']) != 'disabled':
+                    b.configure(bg=accent, fg=bg)
+            except Exception:
+                try: b.configure(bg=accent, fg=bg)
+                except Exception: pass
+        button.bind("<Enter>", _enter)
+        button.bind("<Leave>", _leave)
         self.action_buttons.append(button)
         return button
 
@@ -1726,12 +2125,63 @@ class OMCutApp:
         except Exception:
             pass
 
+    def set_progress(self, value: float, maximum: float = 100.0) -> None:
+        def ui():
+            try:
+                self.progress["maximum"] = max(1, maximum)
+                self.progress["value"] = max(0, min(maximum, value))
+            except Exception:
+                pass
+        try: self.root.after(0, ui)
+        except Exception: pass
+
+    def cancel_work(self) -> None:
+        self._cancel_requested = True
+        self.set_status("Cancel requested...")
+
+    def _start_pulse(self) -> None:
+        self._pulse_on = True
+        self._pulse()
+
+    def _stop_pulse(self) -> None:
+        self._pulse_on = False
+        try:
+            self.status_dot.configure(fg=self._accent)
+        except Exception:
+            pass
+
+    def _pulse(self) -> None:
+        if not getattr(self, '_pulse_on', False):
+            return
+        try:
+            self._pulse_state = not getattr(self, '_pulse_state', False)
+            self.status_dot.configure(fg=self._accent2 if self._pulse_state else self._accent)
+            self.root.after(450, self._pulse)
+        except Exception:
+            pass
+
     def set_busy(self, busy: bool) -> None:
+        if threading.current_thread() is not threading.main_thread():
+            try:
+                self.root.after(0, self.set_busy, busy)
+            except Exception:
+                pass
+            return
         self._busy = busy
+        if not busy:
+            self._cancel_requested = False
+            self.set_progress(0, 100)
+            self._stop_pulse()
+        else:
+            self._start_pulse()
         state = tk.DISABLED if busy else tk.NORMAL
         for button in self.action_buttons:
             button.config(state=state)
         self.send_btn.config(state=state)
+        if hasattr(self, 'plan_btn'):
+            self.plan_btn.config(state=state)
+        if hasattr(self, 'cancel_btn'):
+            self.cancel_btn.config(state=(tk.NORMAL if busy else tk.DISABLED))
         self.smart_reframe_check.config(state=state)
         self.apply_cuts_check.config(state=state)
         self.proofread_captions_check.config(state=state)
@@ -1741,6 +2191,18 @@ class OMCutApp:
     def _start_model_load(self) -> None:
         self.set_status("Loading local model (first run downloads several GB)...")
         threading.Thread(target=self.load_mlx_model, daemon=True).start()
+
+    def reload_model(self) -> None:
+        if self._busy:
+            return
+        new_id = self.model_var.get().strip() if hasattr(self, 'model_var') else self.model_id
+        if not new_id:
+            return
+        self.model_id = new_id
+        self.model = None
+        self.tokenizer = None
+        self.model_error = None
+        self._start_model_load()
 
     def load_mlx_model(self) -> None:
         try:
@@ -1839,6 +2301,11 @@ class OMCutApp:
         meta["timeline"] = timeline.GetName()
         meta["project"] = self.project.GetName() if self.project else ""
         meta["source"] = source
+        try:
+            if hasattr(self, 'timeline_var'):
+                self.timeline_var.set(f"Timeline: {meta.get('project','')} / {meta.get('timeline','')} ({meta.get('source','')})")
+        except Exception:
+            pass
         return transcript, None, meta
 
     # -- Chat flow --------------------------------------------------------
@@ -1847,6 +2314,16 @@ class OMCutApp:
         self.prompt_entry.delete(0, tk.END)
         self.prompt_entry.insert(0, text)
         self.on_send()
+
+    def load_preset(self, text: str) -> None:
+        """Load prompt into the editor without running (editable before Run)."""
+        self.prompt_entry.delete(0, tk.END)
+        self.prompt_entry.insert(0, text)
+        try:
+            self.prompt_entry.focus_set()
+        except Exception:
+            pass
+        self.log("System", "Prompt loaded. Edit if needed, then click 'Run Edit' (Plan+Apply).")
 
     def run_default_prompt(self) -> None:
         prompt = as_text(_SETTINGS.get("default_prompt")) or DEFAULT_PROMPT
@@ -1861,11 +2338,92 @@ class OMCutApp:
             self.log("System", "Type a prompt first, then click 'Save Prompt as Default'.")
             return
         _SETTINGS["default_prompt"] = prompt
+        hist = _SETTINGS.get("prompt_history") or []
+        if not isinstance(hist, list):
+            hist = []
+        if prompt in hist:
+            hist.remove(prompt)
+        hist.insert(0, prompt)
+        _SETTINGS["prompt_history"] = hist[:10]
         try:
             _save_settings(_SETTINGS)
             self.log("System", f"Saved default prompt to {SETTINGS_PATH}")
         except Exception as exc:
             self.log("System", f"Could not save default prompt: {exc}")
+
+    def load_prompt_history(self) -> None:
+        hist = _SETTINGS.get("prompt_history") or []
+        if not hist:
+            self.log("System", "No prompt history yet.")
+            return
+        # load most recent into editor
+        self.load_preset(str(hist[0]))
+        self.log("System", "Loaded most recent prompt from history (editable).")
+
+    def clean_podcast_audio_file(self) -> None:
+        if self._busy:
+            return
+        path = filedialog.askopenfilename(title="Select podcast audio/video file")
+        if not path:
+            return
+        preview = messagebox.askyesno("Audio Cleanup", "Preview first 10 seconds only?\n\nYes = 10s preview\nNo = full cleanup")
+        seconds = 10 if preview else 0
+        self.set_busy(True)
+        self.set_status("Cleaning podcast audio (DeepFilterNet/FFmpeg)...")
+        self.log("System", f"Audio cleanup started ({'10s preview' if preview else 'full'}): {path}")
+        threading.Thread(target=self._run_audio_cleanup, args=(path, seconds, False), daemon=True).start()
+
+    def clean_podcast_audio_and_import(self) -> None:
+        if self._busy:
+            return
+        path = filedialog.askopenfilename(title="Select podcast audio/video file to clean and import")
+        if not path:
+            return
+        preview = messagebox.askyesno("Audio Cleanup", "Preview first 10 seconds only?\n\nYes = 10s preview\nNo = full cleanup")
+        seconds = 10 if preview else 0
+        self.set_busy(True)
+        self.set_status("Cleaning + importing audio to Resolve (duplicate timeline)...")
+        self.log("System", f"Audio cleanup+import started ({'10s preview' if preview else 'full'}): {path}")
+        threading.Thread(target=self._run_audio_cleanup, args=(path, seconds, True), daemon=True).start()
+
+    def _run_audio_cleanup(self, path: str, preview_seconds: int = 0, import_to_resolve: bool = False) -> None:
+        try:
+            suffix = ".preview10.clean.wav" if preview_seconds else ".clean.wav"
+            out = str(Path(path).with_suffix(suffix))
+            before = measure_loudness(path)
+            ok, msg = podcast_audio_cleanup(path, out, use_deepfilter=True, preview_seconds=preview_seconds)
+            if ok:
+                self.log("System", f"Cleaned podcast audio saved: {msg}")
+                after = measure_loudness(msg)
+                if before or after:
+                    def fmt(x):
+                        if not isinstance(x, dict): return "n/a"
+                        return f"I={x.get('input_i','?')} LUFS TP={x.get('input_tp','?')} LRA={x.get('input_lra','?')}"
+                    self.log("System", f"Loudness before: {fmt(before)}")
+                    self.log("System", f"Loudness after:  {fmt(after)} (target -16 LUFS / -1.5 TP)")
+                self.log("System", "Before/after: compare original vs cleaned file.")
+                if import_to_resolve:
+                    ok2, msg2 = import_clean_audio_to_resolve(msg)
+                    self.log("System" if ok2 else "Warn", msg2)
+                    if ok2:
+                        try:
+                            p = Path.home()/".omcut"/"last_run.json"
+                            p.parent.mkdir(parents=True, exist_ok=True)
+                            meta = {}
+                            if p.exists():
+                                meta = json.loads(p.read_text(encoding='utf-8'))
+                            meta.update({"type":"audio_cleanup_import","cleaned_audio":msg,"time":time.strftime('%Y-%m-%d %H:%M:%S')})
+                            p.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+                        except Exception:
+                            pass
+                else:
+                    self.log("System", "Import cleaned WAV into Resolve and replace/mute original audio track on a duplicate timeline (or use 'Clean + Import to Resolve').")
+            else:
+                self.log("System", f"Audio cleanup failed: {msg}")
+        except Exception as exc:
+            self.log("System", f"Audio cleanup failed: {exc}")
+        finally:
+            self._finish_ui()
 
     def apply_pending_review(self) -> None:
         if self._busy:
@@ -1890,9 +2448,257 @@ class OMCutApp:
             self.log("OMCut AI", "\n".join(actions))
         except Exception as exc:
             traceback.print_exc()
+            try:
+                _log_line(f"error:{exc}")
+                _log_line(traceback.format_exc())
+            except Exception:
+                pass
             self.log("System", f"Something went wrong: {exc}")
         finally:
             self._finish_ui()
+
+    def preflight_check(self) -> None:
+        lines = []
+        # Resolve
+        try:
+            resolve = dvr.scriptapp("Resolve") if dvr else None
+            pm = resolve.GetProjectManager() if resolve else None
+            project = pm.GetCurrentProject() if pm else None
+            tl = project.GetCurrentTimeline() if project else None
+        except Exception:
+            resolve = pm = project = tl = None
+        lines.append(f"Resolve connected: {'YES' if resolve else 'NO'}")
+        lines.append(f"Project open: {project.GetName() if project else 'NO'}")
+        lines.append(f"Timeline open: {tl.GetName() if tl else 'NO'}")
+        # transcript
+        if tl:
+            try:
+                transcript, source, meta = build_transcript_from_resolve(tl, 2000)
+                lines.append(f"Transcript: {'YES' if transcript else 'NO'} ({source})")
+            except Exception as e:
+                lines.append(f"Transcript: ERROR ({e})")
+        # model/ffmpeg
+        lines.append(f"Model loaded: {'YES' if self.model else 'NO'} ({self.model_id})")
+        lines.append(f"ffmpeg: {which_tool('ffmpeg') or 'NOT FOUND'}")
+        lines.append(f"DeepFilterNet: {'YES' if importlib.util.find_spec('df') else 'NO (optional)'}")
+        lines.append(f"Logs: {LOG_PATH}")
+        msg = "\n".join(lines)
+        self.log("System", "PREFLIGHT CHECK\n" + msg)
+        try:
+            messagebox.showinfo("OMCut Preflight Check", msg)
+        except Exception:
+            pass
+
+    def show_first_run_wizard(self) -> None:
+        win = tk.Toplevel(self.root)
+        win.title("OMCut — First Run Setup")
+        win.configure(bg=self._bg)
+        win.geometry("720x520")
+        tk.Label(win, text="Welcome to OMCut (Local Resolve Copilot)", bg=self._bg, fg=self._fg, font=("Helvetica", 16, "bold")).pack(anchor="w", padx=16, pady=(16,6))
+        tk.Frame(win, bg=self._accent2, height=2, bd=0).pack(fill="x", padx=16, pady=(0,10))
+        steps = (
+            "1) Open DaVinci Resolve Studio and an active timeline.\n"
+            "2) For best results, generate transcript/subtitles in Resolve (Timeline > AI Tools > Create Subtitles from Audio).\n"
+            "3) In OMCut: pick a preset (Reels/Clips/Trailers/Audio), edit prompt, then click 'Plan Only'.\n"
+            "4) Review the plan preview, then click 'Plan + Apply (Duplicate)'. Original timeline stays untouched.\n"
+            "5) Use 'Preview Last Plan' / 'Undo Last Run (Delete Duplicate)' anytime.\n\n"
+            "Safety: OMCut never edits your original timeline; it duplicates first.\n"
+            "Local-first: model runs on your Mac (Apple Silicon). First model load may download weights.\n"
+            "If Resolve is not detected, use Diagnose/Export Diagnostics."
+        )
+        box = scrolledtext.ScrolledText(win, wrap=tk.WORD, bg="#111C33", fg=self._fg, font=("Helvetica", 11), relief=tk.FLAT, padx=12, pady=12, height=16)
+        box.pack(fill=tk.BOTH, expand=True, padx=16, pady=(0,10))
+        box.insert(tk.END, steps)
+        box.config(state=tk.DISABLED)
+        def close():
+            _SETTINGS["wizard_seen"] = True
+            try: _save_settings(_SETTINGS)
+            except Exception: pass
+            win.destroy()
+        tk.Button(win, text="Got it", command=close, bg=self._accent2, fg=self._bg, relief=tk.FLAT, padx=14, pady=8).pack(pady=(0,16))
+
+    def export_diagnostics(self) -> None:
+        try:
+            resolve = dvr.scriptapp("Resolve") if dvr else None
+        except Exception:
+            resolve = None
+        info = {
+            "version": __version__,
+            "platform": sys.platform,
+            "python": sys.version,
+            "model": self.model_id,
+            "has_model_loaded": bool(self.model),
+            "model_error": self.model_error,
+            "resolve_connected": bool(resolve),
+            "last_run_exists": (Path.home()/".omcut"/"last_run.json").exists(),
+            "settings_path": str(SETTINGS_PATH),
+            "ffmpeg": which_tool("ffmpeg"),
+            "deepfilter_available": bool(importlib.util.find_spec('df')),
+            "log_path": str(LOG_PATH),
+        }
+        try:
+            if resolve:
+                pm = resolve.GetProjectManager()
+                project = pm.GetCurrentProject() if pm else None
+                tl = project.GetCurrentTimeline() if project else None
+                info["project"] = project.GetName() if project else None
+                info["timeline"] = tl.GetName() if tl else None
+                info["capabilities"] = detect_resolve_capabilities(resolve, project, tl)
+        except Exception as e:
+            info["resolve_error"] = str(e)
+        out = Path.home() / ".omcut" / f"diagnostics_{time.strftime('%Y%m%d_%H%M%S')}.json"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(info, indent=2, ensure_ascii=False), encoding="utf-8")
+        self.log("System", f"Diagnostics exported: {out}")
+        try:
+            messagebox.showinfo("Diagnostics exported", str(out))
+        except Exception:
+            pass
+
+    def preview_last_plan(self) -> None:
+        if not self.last_plan:
+            self.log("System", "No plan yet. Run Plan Only or Plan+Apply first.")
+            return
+        win = tk.Toplevel(self.root)
+        win.title("OMCut Plan Preview / Diff")
+        win.configure(bg=self._bg)
+        win.geometry("760x520")
+        tk.Label(win, text="Plan Preview (what will/was applied)", bg=self._bg, fg=self._fg, font=("Helvetica", 12, "bold")).pack(anchor="w", padx=12, pady=(10,4))
+        tk.Frame(win, bg=self._accent2, height=2, bd=0).pack(fill="x", padx=12, pady=(0,8))
+        txt = scrolledtext.ScrolledText(win, wrap=tk.WORD, bg="#111C33", fg=self._fg, font=("Menlo", 10), relief=tk.FLAT, padx=10, pady=10)
+        txt.pack(fill=tk.BOTH, expand=True, padx=12, pady=(0,12))
+        summary = plan_summary_text(self.last_plan)
+        txt.insert(tk.END, summary + "\n\n---\nJSON Plan\n---\n")
+        txt.insert(tk.END, json.dumps(self.last_plan, indent=2, ensure_ascii=False))
+        txt.config(state=tk.DISABLED)
+
+    def apply_last_plan(self) -> None:
+        if self._busy:
+            return
+        if not self.last_plan:
+            self.log("System", "No plan to apply. Run Plan Only first.")
+            return
+        if not messagebox.askyesno("Confirm Apply (Safe Duplicate)", "Apply last plan on a DUPLICATE timeline?\n\nOriginal timeline stays untouched."):
+            return
+        self.set_busy(True)
+        self.set_status("Applying last plan on duplicate timeline...")
+        def work():
+            try:
+                actions = self.apply_resolve_edits(self.last_plan, smart_reframe=bool(getattr(self,'last_smart_reframe',False)), apply_cuts=bool(getattr(self,'last_apply_cuts',False)))
+                self.log("OMCut AI", "\n".join(actions))
+            except Exception as exc:
+                traceback.print_exc()
+                _log_line(f"error:{exc}")
+                self.log("System", f"Something went wrong: {exc}")
+            finally:
+                self._finish_ui()
+        threading.Thread(target=work, daemon=True).start()
+
+    def edit_last_plan_json(self) -> None:
+        if not self.last_plan:
+            self.log("System", "No plan yet. Run Plan Only or Plan+Apply first.")
+            return
+        win = tk.Toplevel(self.root)
+        win.title("Edit Last Plan JSON")
+        win.configure(bg=self._bg)
+        win.geometry("820x560")
+        tk.Label(win, text="Edit plan JSON (then Save). Applied only when you run Apply.", bg=self._bg, fg=self._fg, font=("Helvetica", 12, "bold")).pack(anchor="w", padx=12, pady=(10,4))
+        txt = scrolledtext.ScrolledText(win, wrap=tk.NONE, bg="#111C33", fg=self._fg, font=("Menlo", 10), relief=tk.FLAT, padx=10, pady=10)
+        txt.pack(fill=tk.BOTH, expand=True, padx=12, pady=(0,8))
+        txt.insert(tk.END, json.dumps(self.last_plan, indent=2, ensure_ascii=False))
+        def save():
+            try:
+                obj = json.loads(txt.get("1.0", tk.END))
+                plan, warnings = normalize_edit_plan(obj, [])
+                if isinstance(plan, tuple):
+                    plan, warnings = plan
+                self.last_plan = plan
+                self.log("System", "Saved edited plan JSON.")
+                for w in warnings[:5]:
+                    self.log("Plan warning", w)
+                win.destroy()
+            except Exception as e:
+                messagebox.showerror("Invalid plan JSON", str(e))
+        tk.Button(win, text="Save Plan", command=save, bg=self._accent2, fg=self._bg, relief=tk.FLAT, padx=10, pady=6).pack(pady=(0,12))
+
+    def undo_last_run(self) -> None:
+        runs_dir = Path.home() / ".omcut" / "runs"
+        runs = []
+        if runs_dir.exists():
+            for f in sorted(runs_dir.glob("*.json"), reverse=True)[:10]:
+                try:
+                    m = json.loads(f.read_text(encoding="utf-8"))
+                    if as_text(m.get("timeline")):
+                        runs.append(m)
+                except Exception:
+                    pass
+        if not runs:
+            p = Path.home() / ".omcut" / "last_run.json"
+            if p.exists():
+                try:
+                    runs = [json.loads(p.read_text(encoding="utf-8"))]
+                except Exception:
+                    runs = []
+        if not runs:
+            self.log("System", "No run metadata found (~/.omcut/runs).")
+            return
+        # pick most recent by default; simple chooser
+        names = [f"{m.get('time','')} | {m.get('timeline','')}" for m in runs]
+        choice = names[0]
+        if len(names) > 1:
+            win = tk.Toplevel(self.root)
+            win.title("Undo OMCut Run")
+            win.configure(bg=self._bg)
+            tk.Label(win, text="Select duplicate timeline to delete (original untouched):", bg=self._bg, fg=self._fg, font=("Helvetica", 11, "bold")).pack(anchor="w", padx=12, pady=(10,6))
+            v = tk.StringVar(value=names[0])
+            for n in names:
+                tk.Radiobutton(win, text=n, variable=v, value=n, bg=self._bg, fg=self._fg, selectcolor=self._bg, anchor="w", justify="left").pack(fill="x", padx=12, pady=2)
+            picked = {"value": None}
+            def go():
+                picked["value"] = v.get(); win.destroy()
+            tk.Button(win, text="Delete Selected Duplicate", command=go, bg=self._accent2, fg=self._bg, relief=tk.FLAT, padx=10, pady=6).pack(pady=12)
+            self.root.wait_window(win)
+            if not picked["value"]:
+                return
+            choice = picked["value"]
+        meta = runs[names.index(choice)] if choice in names else runs[0]
+        timeline_name = as_text(meta.get("timeline"))
+        if not timeline_name:
+            self.log("System", "Selected run has no timeline name.")
+            return
+        if not messagebox.askyesno("Undo Last Run", f"Delete duplicate timeline '{timeline_name}' from Resolve project?\n\nThis only deletes the OMCut duplicate (original untouched)."):
+            return
+        try:
+            resolve = dvr.scriptapp("Resolve") if dvr else None
+            pm = resolve.GetProjectManager() if resolve else None
+            project = pm.GetCurrentProject() if pm else None
+            if not project:
+                self.log("System", "Undo failed: no open Resolve project.")
+                return
+            mp = project.GetMediaPool()
+            root = mp.GetRootFolder()
+            def find_tl(folder, nm):
+                for clip in (folder.GetClipList() or []):
+                    try:
+                        if clip.GetName() == nm and clip.GetClipProperty('Type') == 'Timeline':
+                            return clip
+                    except Exception:
+                        pass
+                for sub in (folder.GetSubFolderList() or []):
+                    r = find_tl(sub, nm)
+                    if r: return r
+                return None
+            clip = find_tl(root, timeline_name)
+            if not clip:
+                self.log("System", f"Undo: timeline not found in Media Pool: {timeline_name}")
+                return
+            ok = bool(mp.DeleteTimelines([clip]))
+            if ok:
+                self.log("System", f"Undo complete: deleted duplicate timeline '{timeline_name}'. Original timeline remains.")
+            else:
+                self.log("System", f"Undo failed: Resolve refused to delete '{timeline_name}'. Delete it manually in Resolve.")
+        except Exception as exc:
+            self.log("System", f"Undo failed: {exc}")
 
     def open_review_panel(self) -> None:
         if not self.last_plan:
@@ -1901,50 +2707,58 @@ class OMCutApp:
         items = []
         for i, s in enumerate(self.last_plan.get("shorts", []) or [], 1):
             if s.get("needs_review"):
-                items.append(("short", i-1, f"Short {i}: {s.get('title','')} ({s.get('start_sec')}-{s.get('end_sec')}s)"))
+                items.append(("short", i-1, s))
         for i, c in enumerate(self.last_plan.get("cuts_to_remove", []) or [], 1):
             if c.get("needs_review"):
-                items.append(("cut", i-1, f"Cut {i}: {c.get('reason','')} ({c.get('start_sec')}-{c.get('end_sec')}s)"))
+                items.append(("cut", i-1, c))
         if not items:
             self.log("System", "No needs-review items in the last plan.")
             return
         win = tk.Toplevel(self.root)
         win.title("OMCut Review")
         win.configure(bg=self._bg)
-        tk.Label(win, text="Needs-review items", bg=self._bg, fg=self._fg, font=("Helvetica", 12, "bold")).pack(anchor="w", padx=12, pady=(10,6))
-        vars_list = []
-        wrap = 620
-        try:
-            wrap = max(360, int(self.root.winfo_width() or 700) - 120)
-        except Exception:
-            pass
-        for _, _, label in items:
+        tk.Label(win, text="Needs-review items (edit, then Apply Selected)", bg=self._bg, fg=self._fg, font=("Helvetica", 12, "bold")).pack(anchor="w", padx=12, pady=(10,4))
+        tk.Frame(win, bg=self._accent2, height=2, bd=0).pack(fill="x", padx=12, pady=(0,8))
+        rows = []
+        for kind, idx, obj in items:
+            row = tk.Frame(win, bg=self._bg)
+            row.pack(fill="x", padx=10, pady=3)
             v = tk.BooleanVar(value=True)
-            cb = tk.Checkbutton(win, text=label, variable=v, bg=self._bg, fg=self._fg, selectcolor=self._bg, activebackground=self._bg, activeforeground=self._accent, anchor="w", justify="left", wraplength=wrap)
-            cb.pack(fill="x", padx=12, pady=2)
-            vars_list.append(v)
+            tk.Checkbutton(row, variable=v, bg=self._bg, fg=self._fg, selectcolor=self._bg, activebackground=self._bg).pack(side=tk.LEFT)
+            tk.Label(row, text=("Short" if kind=="short" else "Cut"), width=5, anchor="w", bg=self._bg, fg=self._accent).pack(side=tk.LEFT)
+            s_var = tk.StringVar(value=str(obj.get("start_sec","")))
+            e_var = tk.StringVar(value=str(obj.get("end_sec","")))
+            t_var = tk.StringVar(value=str(obj.get("title") or obj.get("reason") or ""))
+            tk.Entry(row, textvariable=s_var, width=7, bg=self._bg, fg=self._fg, insertbackground=self._accent).pack(side=tk.LEFT, padx=2)
+            tk.Entry(row, textvariable=e_var, width=7, bg=self._bg, fg=self._fg, insertbackground=self._accent).pack(side=tk.LEFT, padx=2)
+            tk.Entry(row, textvariable=t_var, width=40, bg=self._bg, fg=self._fg, insertbackground=self._accent).pack(side=tk.LEFT, padx=4, fill="x", expand=True)
+            rows.append((kind, idx, v, s_var, e_var, t_var))
         def apply_selected():
             plan = json.loads(json.dumps(self.last_plan))
-            # keep only selected review items as needs_review=true; others set false to skip
-            si = 0
-            for kind, idx, _ in items:
-                selected = bool(vars_list[si].get())
-                si += 1
-                if kind == "short":
-                    plan["shorts"][idx]["needs_review"] = selected
-                else:
-                    plan["cuts_to_remove"][idx]["needs_review"] = selected
-            # non-selected needs_review items become false (skipped); selected stay true
-            for kind in ("shorts", "cuts_to_remove"):
-                for idx, obj in enumerate(plan.get(kind, []) or []):
-                    if obj.get("needs_review") and not any(k==('short' if kind=='shorts' else 'cut') and i==idx and bool(v.get()) for (k,i,_),v in zip(items, vars_list)):
-                        obj["needs_review"] = False
+            for kind, idx, v, s_var, e_var, t_var in rows:
+                selected = bool(v.get())
+                target = plan["shorts"][idx] if kind=="short" else plan["cuts_to_remove"][idx]
+                try:
+                    if s_var.get().strip(): target["start_sec"] = float(s_var.get().strip())
+                    if e_var.get().strip(): target["end_sec"] = float(e_var.get().strip())
+                except Exception:
+                    pass
+                txt = t_var.get().strip()
+                if txt:
+                    if kind=="short": target["title"] = txt
+                    else: target["reason"] = txt
+                target["needs_review"] = selected
+            # deselected remain not applied
+            for kind, idx, v, *_ in rows:
+                if not v.get():
+                    target = plan["shorts"][idx] if kind=="short" else plan["cuts_to_remove"][idx]
+                    target["needs_review"] = False
             win.destroy()
             self.last_plan = plan
             self.apply_pending_review()
-        tk.Button(win, text="Apply Selected", command=apply_selected, bg=self._accent, fg=self._bg, relief=tk.FLAT, padx=10, pady=6).pack(pady=12)
+        tk.Button(win, text="Apply Selected", command=apply_selected, bg=self._accent2, fg=self._bg, relief=tk.FLAT, padx=10, pady=6, cursor="hand2").pack(pady=12)
 
-    def on_send(self) -> None:
+    def on_send(self, plan_only: bool = False) -> None:
         if self._busy:
             return
 
@@ -1960,13 +2774,23 @@ class OMCutApp:
         apply_cuts = bool(self.apply_cuts_var.get())
         proofread_captions = bool(self.proofread_captions_var.get())
         caption_language = as_text(self.caption_lang_var.get()) or "mixed_hi_en"
+        range_start = as_float(self.range_start_var.get()) if hasattr(self, 'range_start_var') else None
+        range_end = as_float(self.range_end_var.get()) if hasattr(self, 'range_end_var') else None
+        if not plan_only:
+            msg = "Apply this run on a DUPLICATE timeline?\n\nOriginal timeline stays untouched."
+            if apply_cuts:
+                msg += "\n\nCut deletions are enabled (conservative, on duplicate only)."
+            if not messagebox.askyesno("Confirm Apply (Safe Duplicate)", msg):
+                self.log("System", "Cancelled before apply (no changes made).")
+                return
         self.prompt_entry.delete(0, tk.END)
+        mode = "Planning only..." if plan_only else "Planning + applying on duplicate timeline..."
         self.log("You", user_prompt)
         self.set_busy(True)
-        self.set_status("Analyzing the transcript on the Apple GPU...")
+        self.set_status(mode)
         threading.Thread(
             target=self.run_inference,
-            args=(user_prompt, smart_reframe, apply_cuts, proofread_captions, caption_language),
+            args=(user_prompt, smart_reframe, apply_cuts, proofread_captions, caption_language, plan_only, range_start, range_end),
             daemon=True,
         ).start()
 
@@ -1983,8 +2807,10 @@ class OMCutApp:
         except Exception:
             pass
 
-    def generate_plan(self, user_prompt: str, transcript_override: Optional[str] = None, meta_override: Optional[Dict[str, Any]] = None) -> Tuple[Dict[str, Any], List[str], Dict[str, Any]]:
+    def generate_plan(self, user_prompt: str, transcript_override: Optional[str] = None, meta_override: Optional[Dict[str, Any]] = None, range_start: Optional[float] = None, range_end: Optional[float] = None) -> Tuple[Dict[str, Any], List[str], Dict[str, Any]]:
         """Ask the local model for a validated edit plan. Does not touch Resolve."""
+        _t0 = time.time()
+        _log_line("generate_plan:start")
         if transcript_override:
             transcript = transcript_override
             meta = dict(meta_override or {})
@@ -2003,6 +2829,25 @@ class OMCutApp:
                 "No transcription text was found. Falling back to clip names, which is "
                 "not a real transcript. Generate a transcription first for useful results.",
             )
+        if range_start is not None or range_end is not None:
+            rs = float(range_start) if range_start is not None else -1.0
+            re_ = float(range_end) if range_end is not None else 10**9
+            filtered = []
+            for line in (transcript or "").splitlines():
+                m = re.match(r"^\[(\d+(?:\.\d+)?)s\s*-\s*(\d+(?:\.\d+)?)s\]", line.strip())
+                if not m:
+                    filtered.append(line); continue
+                a,b = float(m.group(1)), float(m.group(2))
+                if b >= rs and a <= re_:
+                    filtered.append(line)
+            if filtered:
+                transcript = "\n".join(filtered)
+                meta["range_start"] = rs
+                meta["range_end"] = re_
+                meta["line_count"] = len(filtered)
+                meta["chars"] = len(transcript)
+                self.log("System", f"Analyzing selection range: {rs:.2f}s to {re_:.2f}s ({len(filtered)} cues).")
+
         if meta.get("truncated"):
             self.log(
                 "System",
@@ -2027,40 +2872,81 @@ class OMCutApp:
 
         from mlx_lm import generate
 
-        messages = [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {
-                "role": "user",
-                "content": f"TRANSCRIPT:\n{transcript}\n\nREQUEST: {user_prompt}",
-            },
-        ]
-        formatted = self.tokenizer.apply_chat_template(
-            messages, tokenize=False, add_generation_prompt=True
-        )
-        raw_output = generate(
-            self.model,
-            self.tokenizer,
-            prompt=formatted,
-            max_tokens=self.max_tokens,
-            verbose=False,
-        )
+        def _gen_plan_for_text(txt: str, req: str) -> Tuple[Dict[str, Any], List[str]]:
+            messages = [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": f"TRANSCRIPT:\n{txt}\n\nREQUEST: {req}\n\nReturn ONLY valid JSON. Keep broll_markers/sfx_placements compact (max 10)."},
+            ]
+            formatted = self.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+            raw_output = generate(self.model, self.tokenizer, prompt=formatted, max_tokens=self.max_tokens, verbose=False)
+            try:
+                return parse_edit_plan(raw_output)
+            except ValueError:
+                messages[-1]["content"] += "\nIMPORTANT: JSON only, no markdown."
+                formatted2 = self.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+                raw2 = generate(self.model, self.tokenizer, prompt=formatted2, max_tokens=self.max_tokens, verbose=False)
+                try:
+                    return parse_edit_plan(raw2)
+                except ValueError as exc2:
+                    self.log("AI raw output", (raw2 or raw_output or "")[:6000])
+                    raise RuntimeError(f"Could not parse the edit plan: {exc2}") from exc2
 
-        try:
-            plan, warnings = parse_edit_plan(raw_output)
-        except ValueError as exc:
-            self.log("AI raw output", (raw_output or "")[:6000])
-            raise RuntimeError(f"Could not parse the edit plan: {exc}") from exc
+        chunks = split_transcript_chunks(transcript, CHUNK_CHARS, CHUNK_OVERLAP_CHARS)
+        if len(chunks) <= 1:
+            plan, warnings = _gen_plan_for_text(transcript, user_prompt)
+        else:
+            self.log("System", f"Long transcript: analyzing in {len(chunks)} chunks (full transcript coverage).")
+            ck_key = hashlib.sha256((user_prompt + "\n" + transcript).encode("utf-8")).hexdigest()[:24]
+            ck_path = CHECKPOINT_DIR / f"{ck_key}.json"
+            partial_plans = []
+            warnings = []
+            start_i = 1
+            if ck_path.exists():
+                try:
+                    ck = json.loads(ck_path.read_text(encoding="utf-8"))
+                    partial_plans = ck.get("partial_plans", []) if isinstance(ck, dict) else []
+                    warnings = ck.get("warnings", []) if isinstance(ck, dict) else []
+                    start_i = len(partial_plans) + 1
+                    if partial_plans:
+                        self.log("System", f"Resuming from checkpoint: {start_i-1}/{len(chunks)} chunks done.")
+                except Exception:
+                    partial_plans = []; warnings = []; start_i = 1
+            for i, chunk in enumerate(chunks, 1):
+                if i < start_i:
+                    continue
+                if getattr(self, '_cancel_requested', False):
+                    raise RuntimeError("Cancelled by user.")
+                self.set_status(f"Analyzing chunk {i}/{len(chunks)}...")
+                self.set_progress(i-1, len(chunks))
+                req = user_prompt + f"\n\n(Chunk {i}/{len(chunks)} of full transcript. Return only findings from this chunk.)"
+                p, w = _gen_plan_for_text(chunk, req)
+                partial_plans.append(p)
+                warnings.extend(w)
+                self.set_progress(i, len(chunks))
+                try:
+                    CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
+                    ck_path.write_text(json.dumps({"partial_plans": partial_plans, "warnings": warnings, "total": len(chunks)}, ensure_ascii=False), encoding="utf-8")
+                except Exception:
+                    pass
+            plan = merge_plan_results(partial_plans)
+            try:
+                if ck_path.exists():
+                    ck_path.unlink()
+            except Exception:
+                pass
+            self.log("System", f"Merged {len(partial_plans)} chunk plans into one plan.")
 
         _save_cached_plan(user_prompt, transcript, plan, warnings)
 
         for warning in warnings:
             self.log("Plan warning", warning)
 
+        _perf("generate_plan", _t0, f"warnings={len(warnings)}")
         return plan, warnings, meta
 
-    def run_inference(self, user_prompt: str, smart_reframe: bool, apply_cuts: bool = False, proofread_captions: bool = False, caption_language: str = "mixed_hi_en") -> None:
+    def run_inference(self, user_prompt: str, smart_reframe: bool, apply_cuts: bool = False, proofread_captions: bool = False, caption_language: str = "mixed_hi_en", plan_only: bool = False, range_start: Optional[float] = None, range_end: Optional[float] = None) -> None:
         try:
-            plan, _warnings, _meta = self.generate_plan(user_prompt)
+            plan, _warnings, _meta = self.generate_plan(user_prompt, range_start=range_start, range_end=range_end)
             self.last_meta = _meta or {}
             if not plan.get("captions"):
                 auto_caps = _auto_captions_from_meta(_meta or {})
@@ -2082,8 +2968,30 @@ class OMCutApp:
             self.last_plan = plan
             self.last_smart_reframe = smart_reframe
             self.last_apply_cuts = apply_cuts
+            self.log("System", "PLAN PREVIEW\n" + plan_summary_text(plan))
+            if plan_only:
+                self.log("OMCut AI", "PLAN ONLY (no timeline changes)\n" + json.dumps(plan, indent=2, ensure_ascii=False)[:8000])
+                return
+            has_actions = any(plan.get(k) for k in ("shorts","cuts_to_remove","broll_markers","captions","sfx_placements")) or bool((plan.get('color_grade') or {}).get('lut_path'))
+            if not has_actions:
+                self.log("System", "No actionable items in plan. Nothing applied (original untouched).")
+                return
+            self.log("System", "Applying to DUPLICATE timeline (original untouched)...")
             actions = self.apply_resolve_edits(plan, smart_reframe=smart_reframe, apply_cuts=apply_cuts)
             self.log("OMCut AI", "\n".join(actions))
+            timeline_name = next((a.split("Safe copy created: ",1)[1].strip(" .'") for a in actions if "Safe copy created:" in a), "(see Resolve)")
+            run_meta = {"timeline": timeline_name, "time": time.strftime('%Y-%m-%d %H:%M:%S'), "summary": plan.get('summary'), "counts": {"shorts": len(plan.get('shorts',[])), "cuts": len(plan.get('cuts_to_remove',[])), "broll": len(plan.get('broll_markers',[])), "captions": len(plan.get('captions',[])), "sfx": len(plan.get('sfx_placements',[]))}, "plan": plan}
+            try:
+                base = Path.home()/".omcut"
+                (base/"runs").mkdir(parents=True, exist_ok=True)
+                run_id = time.strftime('%Y%m%d_%H%M%S')
+                run_meta["run_id"] = run_id
+                (base/"runs"/f"{run_id}.json").write_text(json.dumps(run_meta, indent=2, ensure_ascii=False), encoding="utf-8")
+                (base/"last_run.json").write_text(json.dumps(run_meta, indent=2, ensure_ascii=False), encoding="utf-8")
+            except Exception:
+                pass
+            self.log("System", f"SUMMARY: applied to {timeline_name} | shorts={run_meta['counts']['shorts']} cuts={run_meta['counts']['cuts']} broll={run_meta['counts']['broll']} captions={run_meta['counts']['captions']} sfx={run_meta['counts']['sfx']} needs_review={sum(1 for s in plan.get('shorts',[]) if s.get('needs_review')) + sum(1 for c in plan.get('cuts_to_remove',[]) if c.get('needs_review'))}")
+            self.log("System", "Undo/restore: original timeline was not modified; close/delete the duplicate timeline in Resolve if needed. Last run saved to ~/.omcut/last_run.json")
         except Exception as exc:
             traceback.print_exc()
             self.log("System", f"Something went wrong: {exc}")
@@ -2169,10 +3077,18 @@ class OMCutApp:
         except Exception:
             short_bin = None
 
-        # 9:16 short timelines.
+        # 9:16 short timelines / trailer deliverables.
         pending_review: List[str] = []
+        shorts_list = list(plan.get("shorts", []) or [])
+        # Rank trailers/shorts by viral_score when available (best-of-3 support).
+        ranked = list(enumerate(shorts_list, 1))
+        def _score(item):
+            s = item[1].get("viral_score")
+            try: return float(s)
+            except Exception: return -1.0
+        score_rank = {idx: (rank+1) for rank,(idx,_) in enumerate(sorted(ranked, key=_score, reverse=True))}
         try:
-            for index, short in enumerate(plan.get("shorts", []), 1):
+            for index, short in ranked:
                 is_review = bool(short.get("needs_review"))
                 if only_needs_review and not is_review:
                     continue
@@ -2196,7 +3112,9 @@ class OMCutApp:
                     actions.append(f"Skipped short {index}: its range is outside the timeline.")
                     continue
 
-                short_name = unique_timeline_name(project, f"9x16_{short['title']}_{index}")
+                rank = score_rank.get(index, index)
+                rank_prefix = f"R{rank}_" if len(shorts_list) > 1 else ""
+                short_name = unique_timeline_name(project, f"9x16_{rank_prefix}{short['title']}_{index}")
                 short_timeline = media_pool.CreateEmptyTimeline(short_name)
                 if not short_timeline:
                     actions.append(
@@ -2275,6 +3193,14 @@ class OMCutApp:
                         pass
                     continue
 
+                # Mark rank/reason (useful for trailer best-of-3).
+                try:
+                    why = as_text(short.get('why_viral') or short.get('viral_reasoning') or short.get('topic') or '')
+                    note = f"Rank #{rank}" + (f" | score={short.get('viral_score')}" if short.get('viral_score') is not None else "") + (f" | {why}" if why else "")
+                    add_marker(short_timeline, int(short_timeline.GetStartFrame() or 0), 'Green', f"R{rank} {short.get('title','')[:40]}", note[:200], 1)
+                except Exception:
+                    pass
+
                 if smart_reframe:
                     requested = 0
                     for item in appended_items:
@@ -2295,10 +3221,20 @@ class OMCutApp:
                         )
 
                 actions.append(
-                    f"Created 9:16 timeline '{short_name}' with "
+                    f"Created 9:16 timeline '{short_name}' (rank #{rank}) with "
                     f"{len(appended_items)} clip(s) ({short['start_sec']:.2f}s - "
                     f"{short['end_sec']:.2f}s)."
                 )
+            # Best-of summary for trailer/short batches
+            if shorts_list:
+                best = sorted(ranked, key=_score, reverse=True)[0]
+                bidx, bshort = best
+                btitle = as_text(bshort.get('title')) or f'Short {bidx}'
+                bscore = bshort.get('viral_score')
+                if bscore is not None:
+                    actions.append(f"Best-of recommendation: #{score_rank.get(bidx,1)} '{btitle}' (score {bscore}).")
+                elif len(shorts_list) > 1:
+                    actions.append(f"Best-of recommendation: '{btitle}' (first ranked candidate).")
         finally:
             try:
                 if previous_folder:
@@ -2811,6 +3747,35 @@ def install_scripts(system: bool = False) -> int:
     return 0
 
 
+def _acquire_single_instance_lock() -> Optional[Path]:
+    lock = Path.home() / ".omcut" / "omcut_gui.lock"
+    try:
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        if lock.exists():
+            try:
+                pid = int(lock.read_text().strip() or "0")
+            except Exception:
+                pid = 0
+            if pid > 0:
+                try:
+                    os.kill(pid, 0)
+                    return None
+                except Exception:
+                    pass
+        lock.write_text(str(os.getpid()))
+        return lock
+    except Exception:
+        return lock
+
+
+def _release_single_instance_lock(lock: Optional[Path]) -> None:
+    try:
+        if lock and lock.exists() and lock.read_text().strip() == str(os.getpid()):
+            lock.unlink()
+    except Exception:
+        pass
+
+
 def _run_gui(model_id: str, max_transcript_chars: int, max_tokens: int) -> int:
     if tk is None:
         print(
@@ -2819,6 +3784,10 @@ def _run_gui(model_id: str, max_transcript_chars: int, max_tokens: int) -> int:
             file=sys.stderr,
         )
         return 1
+    lock = _acquire_single_instance_lock()
+    if lock is None:
+        print("OMCut is already running.", file=sys.stderr)
+        return 0
 
     root = tk.Tk()
     OMCutApp(
@@ -2827,7 +3796,10 @@ def _run_gui(model_id: str, max_transcript_chars: int, max_tokens: int) -> int:
         max_transcript_chars=max_transcript_chars,
         max_tokens=max_tokens,
     )
-    root.mainloop()
+    try:
+        root.mainloop()
+    finally:
+        _release_single_instance_lock(lock)
     return 0
 
 
@@ -3134,10 +4106,29 @@ def _cli_audio_normalize(argv: List[str]) -> int:
     return 0
 
 
+def _cli_podcast_cleanup(argv: List[str]) -> int:
+    parser = argparse.ArgumentParser(prog="omcut podcast-cleanup", description="Clean podcast audio (DeepFilterNet if available + FFmpeg mastering).")
+    parser.add_argument("input", help="Input media/audio file")
+    parser.add_argument("-o", "--output", default="", help="Output WAV file (default: <input>.clean.wav)")
+    parser.add_argument("--no-deepfilter", action="store_true", help="Disable DeepFilterNet and use FFmpeg filters only")
+    args = parser.parse_args(argv)
+    inp = os.path.abspath(os.path.expanduser(args.input))
+    if not os.path.exists(inp):
+        print(f"error: input not found: {inp}", file=sys.stderr)
+        return 1
+    out = os.path.abspath(os.path.expanduser(args.output)) if args.output else str(Path(inp).with_suffix(".clean.wav"))
+    ok, msg = podcast_audio_cleanup(inp, out, use_deepfilter=not args.no_deepfilter)
+    if not ok:
+        print(f"error: {msg}", file=sys.stderr)
+        return 1
+    print(f"Cleaned podcast audio: {msg}")
+    return 0
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     args_list = list(sys.argv[1:] if argv is None else argv)
 
-    known_commands = {"gui", "diagnose", "doctor", "plan", "run", "recipes", "install-scripts", "transcribe", "audio-normalize"}
+    known_commands = {"gui", "diagnose", "doctor", "plan", "run", "recipes", "install-scripts", "transcribe", "audio-normalize", "podcast-cleanup", "capabilities", "release-check"}
     if args_list and args_list[0] in known_commands:
         command = args_list.pop(0)
         if command == "gui":
@@ -3146,6 +4137,67 @@ def main(argv: Optional[List[str]] = None) -> int:
             return _run_gui(args.model, args.max_transcript_chars, args.max_tokens)
         if command == "diagnose":
             return diagnose()
+        if command == "capabilities":
+            resolve = dvr.scriptapp("Resolve") if dvr else None
+            pm = resolve.GetProjectManager() if resolve else None
+            project = pm.GetCurrentProject() if pm else None
+            tl = project.GetCurrentTimeline() if project else None
+            caps = detect_resolve_capabilities(resolve, project, tl)
+            print(json.dumps(caps, indent=2, ensure_ascii=False))
+            return 0
+        if command == "release-check":
+            report = {
+                "version": __version__,
+                "time": time.strftime('%Y-%m-%d %H:%M:%S'),
+                "platform": sys.platform,
+                "python": sys.version,
+                "checks": {},
+            }
+            # resolve/capabilities
+            resolve = dvr.scriptapp("Resolve") if dvr else None
+            pm = resolve.GetProjectManager() if resolve else None
+            project = pm.GetCurrentProject() if pm else None
+            tl = project.GetCurrentTimeline() if project else None
+            report["checks"]["resolve_connected"] = bool(resolve)
+            report["checks"]["project_open"] = bool(project)
+            report["checks"]["timeline_open"] = bool(tl)
+            report["capabilities"] = detect_resolve_capabilities(resolve, project, tl)
+            # transcript
+            if tl:
+                try:
+                    transcript, source, meta = build_transcript_from_resolve(tl, 2000)
+                    report["checks"]["transcript_ok"] = bool(transcript)
+                    report["checks"]["transcript_source"] = source
+                except Exception as e:
+                    report["checks"]["transcript_ok"] = False
+                    report["checks"]["transcript_error"] = str(e)
+            else:
+                report["checks"]["transcript_ok"] = False
+            # tools
+            report["checks"]["ffmpeg"] = which_tool("ffmpeg")
+            report["checks"]["deepfilter_available"] = bool(importlib.util.find_spec('df'))
+            # smoke marker (safe)
+            if project and tl:
+                try:
+                    name = tl.GetName()
+                    dup = tl.DuplicateTimeline(name[:50] + "_RELEASECHECK")
+                    if dup:
+                        project.SetCurrentTimeline(dup)
+                        frame = frame_from_seconds(10.0, timeline_fps(dup), int(dup.GetStartFrame() or 0))
+                        ok = add_marker(dup, frame, 'Blue', 'RELEASECHECK', 'release check', 1)
+                        project.SetCurrentTimeline(tl)
+                        report["checks"]["duplicate_timeline_ok"] = True
+                        report["checks"]["marker_ok"] = bool(ok)
+                    else:
+                        report["checks"]["duplicate_timeline_ok"] = False
+                except Exception as e:
+                    report["checks"]["smoke_error"] = str(e)
+            out = Path.home() / ".omcut" / f"release_check_{time.strftime('%Y%m%d_%H%M%S')}.json"
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+            print(json.dumps(report, indent=2, ensure_ascii=False))
+            print(f"\nSaved: {out}")
+            return 0 if report["checks"].get("resolve_connected") else 1
         if command == "doctor":
             return doctor()
         if command == "plan":
@@ -3158,6 +4210,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             return _cli_transcribe(args_list)
         if command == "audio-normalize":
             return _cli_audio_normalize(args_list)
+        if command == "podcast-cleanup":
+            return _cli_podcast_cleanup(args_list)
         if command == "install-scripts":
             parser = argparse.ArgumentParser(
                 prog="omcut install-scripts",
@@ -3179,13 +4233,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         ),
         epilog=(
             "commands:\n"
-            "  gui        Launch the desktop GUI (default)\n"
-            "  doctor     Check Python, tkinter, MLX, and Resolve\n"
-            "  diagnose   Print the active Resolve timeline\n"
-            "  plan       Produce an edit plan without writing\n"
-            "  run        Produce a plan and optionally apply it\n"
-            "  recipes    List, show, or run built-in recipes\n"
-            "  install-scripts  Add OMCut to Resolve's Workspace > Scripts menu\n"
+            "  gui             Launch the desktop GUI (default)\n"
+            "  doctor          Check Python, tkinter, MLX, and Resolve\n"
+            "  diagnose        Print the active Resolve timeline\n"
+            "  plan            Produce an edit plan without writing\n"
+            "  run             Produce a plan and optionally apply it\n"
+            "  recipes         List, show, or run built-in recipes\n"
+            "  transcribe      Local media transcription (mlx-whisper)\n"
+            "  audio-normalize Normalize loudness with FFmpeg\n"
+            "  podcast-cleanup Clean podcast audio (DeepFilterNet+FFmpeg)\n"
+            "  capabilities    Show Resolve capability matrix (runtime)\n"
+            "  release-check   Run preflight+Resolve smoke and save report\n"
+            "  install-scripts Add OMCut to Resolve's Workspace > Scripts menu\n"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )

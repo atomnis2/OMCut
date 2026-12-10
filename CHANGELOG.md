@@ -4,23 +4,28 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.2.0-alpha] - 2026-05-07
 
-### Added (local)
-- Responsive GUI layout (resizable window, dynamic wrap, 2/3-column action grid).
-- Default prompt support (`OMCUT_DEFAULT_PROMPT` / saved settings) + GUI save/run default actions.
-- Caption pipeline v1.5: SRT/VTT export, dynamic short-chunk captions, ASS export with keyword highlights, proofreading (Hindi Devanagari / English Roman / mixed script rules).
-- SFX/LUT planning hooks: Media Pool SFX placement by keyword (best-effort) and LUT-path apply.
-- Viral Reels / Jump Cuts presets, production brief + scorecard JSON export.
-- Review queue v1 (select/apply needs-review items) and conservative cut deletion option.
-- FFmpeg/mlx-whisper helpers + CLI: `transcribe`, `audio-normalize`, `plan/run --transcript-file --media`.
+### Added
+- Modern sidebar GUI redesign (Workspace/Reels/Trailers/Audio Cleanup/Settings) with branded dark theme and warm coral accent.
+- 6-hook / 6-reel (30–90s) / 6-clip (5–10 min) presets, trailer planning preset (3 options), jump-cuts/mistakes presets; prompts editable before run.
+- Plan Only / Plan + Apply (Duplicate) actions, cancel, progress bar, timeline panel, model selector/load.
+- Long-form planning: chunked transcript analysis with overlap/merge, checkpoint resume (`~/.omcut/checkpoints`), selection range, JSON-repair retry.
+- Review editor for needs-review items (edit start/end/text, apply selected) + prompt history.
+- Podcast audio cleanup: `omcut podcast-cleanup` CLI and GUI file picker (DeepFilterNet when installed + FFmpeg mastering chain), 10s preview/full output.
+- Local helpers: `transcribe` (mlx-whisper), `audio-normalize` (FFmpeg), transcript-file/media planning inputs.
+- Caption pipeline improvements (SRT/VTT/ASS export, dynamic chunks, proofreading for Hindi Devanagari/English Roman/mixed).
+- Packaging/docs updates: v0.2.0 metadata, self-contained DMG build script (PyInstaller + optional ffmpeg bundling).
 
-### Still not implemented
-- Full ripple/split/trim executor, preview diff/undo.
-- Fully automatic Text+/Fusion animated captions and Fairlight ducking automation.
-- PowerGrade/DRX gallery apply + scope UI.
-- Chunked longform planning/progress-resume.
-- Signed/notarized self-contained DMG + auto-update.
+### Completed in this alpha (with limits)
+- Trailer Studio: 3 ranked trailer timelines auto-assembled as Resolve deliverables (ranked by score, best-of recommendation, markers). Export/render is still manual in Resolve.
+- Podcast cleanup: local cleanup (DeepFilterNet when installed + FFmpeg mastering) with preview/full output, plus **Clean + Import to Resolve (Duplicate)** flow (imports cleaned WAV, duplicates timeline, mutes original audio tracks best-effort, places cleaned audio). Track placement can vary by Resolve API/version.
+- Preview/undo: Plan Preview window (summary + JSON) and **Undo Last Run** (deletes last OMCut duplicate timeline after confirmation; original untouched).
+
+### Remaining release caveats
+- Bundled DeepFilterNet/ffmpeg inside DMG depends on build environment (script supports bundling when present).
+- Signed/notarized DMG + auto-update (no Apple Developer ID/notarization creds; Gatekeeper workaround required).
+- Full ripple/split/trim executor, Fusion animated captions, Fairlight ducking automation, PowerGrade/DRX gallery apply.
 
 ## [0.1.0] - 2026-12-09
 

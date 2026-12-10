@@ -5,34 +5,35 @@
 # OMCut
 
 **Local AI edit assistant for DaVinci Resolve Studio.**  
-Built by [OriginalMotion](https://github.com/atomnis2/OriginalMotion).
+Built by [OriginalMotion](https://github.com/atomnis2).
 
-[![tests](https://github.com/atomnis2/OriginalMotion/actions/workflows/tests.yml/badge.svg)](https://github.com/atomnis2/OriginalMotion/actions/workflows/tests.yml)
+[![tests](https://github.com/atomnis2/OMCut/actions/workflows/tests.yml/badge.svg)](https://github.com/atomnis2/OMCut/actions/workflows/tests.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
 
-A fully local, Apple Silicon AI edit assistant for **DaVinci Resolve Studio**. It reads the active timeline's subtitle track, asks a local MLX model for an edit plan, then builds 9:16 short timelines and places review markers on a **safe duplicate** of your timeline.
+OMCut reads the active Resolve timeline transcript, asks a local MLX model for an edit plan, then applies safe timeline actions on a **duplicate timeline** (original untouched).
 
 No Ollama. No LM Studio. No cloud API keys and no per-token bill. The model runs on the Apple GPU through [MLX](https://github.com/ml-explore/mlx).
 
 ![OMCut desktop window](docs/assets/omcut-window.png)
 
-*OMCut desktop window (macOS Apple Silicon alpha). Run `omcut gui` for the live app.*
+*OMCut desktop window (macOS Apple Silicon alpha, v0.2.0). Run `omcut gui` for the live app.*
 
-> **Early-stage software.** OMCut suggests edits; it does not make final creative decisions. Always review the duplicated timeline before deleting clips or markers.
+> **Early-stage software.** OMCut suggests edits; it does not make final creative decisions. Always review the duplicated timeline before applying or exporting.
 
 ## Download
 
-- **Releases (always include DMG):** https://github.com/atomnis2/OriginalMotion/releases
+- **Releases (always include DMG):** https://github.com/atomnis2/OMCut/releases
 - macOS release asset: `OMCut-<version>-macOS-AppleSilicon.dmg` (contains branded `OMCut.app` — drag to Applications, then open).
 - Source zip/tar.gz are GitHub auto-archives. Future macOS releases must attach a `.dmg` (see `docs/RELEASING.md`).
 
-## What it does
+## What it does (v0.2.0 alpha)
 
-- **Viral hook / 9:16 shorts builder** — Finds candidate segments and creates `1080x1920` timelines in an `OMCut Shorts` media-pool bin.
-- **Mistake and silence markers** — Adds red timeline markers over repeated takes, verbal stumbles, and long gaps (conservative delete is optional).
-- **B-roll/SFX/caption markers** — Adds markers and exports dynamic caption files (SRT/VTT/ASS) and production briefs.
-- **Local transcript/longform helpers** — Resolve transcript first; optional local `mlx-whisper` transcription and FFmpeg audio normalization via CLI.
+- **Viral hooks / reels / clips presets** — 6 viral hooks (9:16), 6 reels (30–90s), 6 clips (5–10 min), jump-cut/mistake cleanup presets (editable before run).
+- **Trailer Studio** — 3 trailer options (Hollywood / Netflix doc / Podcast, 30–120s) auto-assembled as ranked Resolve timelines (best-of recommendation + markers). Export/render is manual.
+- **Podcast audio cleanup** — Local file cleanup via FFmpeg mastering (+ DeepFilterNet denoise when installed); preview 10s/full output, and optional import-to-Resolve on a duplicate timeline (best-effort track replace/mute).
+- **Long-form aware planning** — Chunked transcript analysis with checkpoint/resume, progress, cancel, and selection range.
+- **Review before apply** — Plan Only / Plan + Apply (Duplicate), needs-review editor, prompt history, model selector, plan preview, undo last duplicate.
 - **Non-destructive by default** — Duplicates the active timeline before apply. If duplication fails, it stops instead of editing your original.
 - **Local-first inference** — MLX model runs locally (model weights download/cache on first use unless local path is configured).
 
@@ -61,8 +62,8 @@ The GUI and terminal share the same engine, so the CLI will come to the other pl
 ## Install
 
 ```bash
-git clone https://github.com/atomnis2/OriginalMotion.git
-cd OriginalMotion
+git clone https://github.com/atomnis2/OMCut.git
+cd OMCut
 
 # Recommended: Homebrew Python 3.12 (includes a matching tkinter).
 brew install python@3.12 python-tk@3.12
@@ -162,6 +163,11 @@ omcut transcribe /path/to/video.mp4 --json
 omcut plan --transcript-file /path/to/transcript.json "Create viral reels plan"
 omcut plan --media /path/to/video.mp4 "Create viral reels plan"
 omcut audio-normalize /path/to/video.mp4
+```
+
+```bash
+omcut podcast-cleanup /path/to/podcast.wav -o /path/to/podcast.clean.wav
+# optional: --no-deepfilter
 ```
 
 Safety rules for the terminal:
