@@ -14,11 +14,16 @@ permissions:
 
 jobs:
   build-dmg:
-    name: Build macOS DMG
+    name: Build macOS DMG (self-contained via PyInstaller)
     runs-on: macos-14
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
       - name: Build DMG
         run: |
@@ -27,17 +32,17 @@ jobs:
             VERSION="0.0.0-dev"
           fi
           chmod +x scripts/build_dmg.sh
-          ./scripts/build_dmg.sh "$VERSION"
+          ./scripts/build_dmg.sh "$VERSION" --force-rebuild --replace-existing
 
       - name: Upload DMG artifact
         uses: actions/upload-artifact@v4
         with:
           name: omcut-dmg
-          path: dist/*.dmg
+          path: dist/*-selfcontained.dmg
 
       - name: Attach DMG to GitHub Release
         if: github.event_name == 'release' || startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/*.dmg
+          files: dist/*-selfcontained.dmg
           fail_on_unmatched_files: true
